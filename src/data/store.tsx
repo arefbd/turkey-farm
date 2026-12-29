@@ -126,7 +126,11 @@ function normalize(s: AppState): AppState {
         : {},
   }));
   next.transactions = (next.transactions || []).map((t) => ({ ...t, locked: !!t.locked }));
-  next.payments = (next.payments || []).map((p) => ({ ...p, locked: !!p.locked }));
+  next.payments = (next.payments || []).map((p) => ({
+    ...p,
+    flockId: p.flockId || '',
+    locked: !!p.locked,
+  }));
   next.accounts = (next.accounts || []).map((a) => ({
     ...a,
     kind: a.kind || 'صندوق مشترک',
@@ -135,7 +139,14 @@ function normalize(s: AppState): AppState {
     note: a.note || '',
     active: a.active !== false,
   }));
-  next.transfers = next.transfers || [];
+  next.contributions = (next.contributions || []).map((c) => ({
+    ...c,
+    flockId: c.flockId || '',
+  }));
+  next.transfers = (next.transfers || []).map((t) => ({
+    ...t,
+    flockId: t.flockId || '',
+  }));
   next.flocks = (next.flocks || []).map((f) => ({
     ...f,
     shareMode: f.shareMode === 'percent' ? 'percent' : 'unit',
@@ -524,12 +535,43 @@ export const actions = {
     commit({ ...state, [col]: list.filter((o) => o.id !== id) } as AppState);
   },
 
-  /** حذف گله همراه با رکوردهای روزانه‌اش */
+  /** حذف گله همراه با رکوردها و اسناد اختصاصی مرتبط با آن گله بدون باقی‌ماندن داده معلق */
   removeFlock(id: string): void {
+    const removedTxIds = new Set(state.transactions.filter((t) => t.flockId === id).map((t) => t.id));
+    // برگرداندن اثر انبار معاملات همین گله در صورت وجود
+    state.transactions
+      .filter((t) => t.flockId === id)
+      .forEach((t) => {
+        const revDelta = txStockDelta(t, -1);
+        if (Object.keys(revDelta).length > 0) {
+          actions.adjustStock(revDelta, {
+            date: t.date,
+            reason: 'حذف گله و برگشت اسناد انبار مرتبط',
+            refType: 'transaction',
+            refId: t.code,
+            warehouseId: t.warehouseId,
+            warehouseName: t.warehouse,
+          });
+        }
+      });
+
     commit({
       ...state,
       flocks: state.flocks.filter((f) => f.id !== id),
       daily: state.daily.filter((d) => d.flockId !== id),
+      expenses: state.expenses.filter((e) => e.flockId !== id),
+      transactions: state.transactions.filter((t) => t.flockId !== id),
+      sales: state.sales.filter((sa) => sa.flockId !== id),
+      vaccines: state.vaccines.filter((v) => v.flockId !== id),
+      tasks: state.tasks.filter((tk) => tk.flockId !== id),
+      contributions: state.contributions.filter((c) => c.flockId !== id),
+      transfers: state.transfers.filter((tr) => tr.flockId !== id),
+      payments: state.payments.filter(
+        (p) => p.flockId !== id && (!p.transactionId || !removedTxIds.has(p.transactionId)),
+      ),
+      partnershipUnits: (state.partnershipUnits || []).filter(
+        (u) => !(u.scope === 'flock' && u.targetId === id),
+      ),
     });
   },
 
@@ -1395,6 +1437,7 @@ export const actions = {
         ownerId: '',
         personId: chq.personId || '',
         accountId: opts.destinationAccountId,
+        flockId: chq.flockId || '',
         amount: chq.amount,
         method: 'cheque',
         transactionId: chq.transactionId || '',
@@ -1506,58 +1549,103 @@ export function activeFlocks(s: AppState) {
   return s.flocks.filter((f) => f.status !== 'closed');
 }
 
-export function totalShare(s: AppState): number {
-  return sum(s.partners, 'share');
+export function clearChequeFlockId(chq: Cheque): string {
+  return chq.flockId || '';
 }
 
-/** سهم هر شریک از یک هزینه (پشتیبانی از درصدی و نسبتی/سهمی) */
+/** بررسی مطابقت شناسه گله یک رکورد با فیلتر انتخاب‌شده (گله خاص، چند گله، فقط خارج از گله، یا کل مزرعه) */
+export function matchFlockScope(recordFlockId: string | undefined, filter: ExpenseFilter = {}): boolean {
+  if (filter.onlyGeneral || filter.flockId === '__general__') {
+    return !recordFlockId;
+  }
+  const targets: string[] = [];
+  if (filter.flockId) targets.push(filter.flockId);
+  if (filter.flockIds?.length) {
+    filter.flockIds.forEach((id) => {
+      if (!targets.includes(id)) targets.push(id);
+    });
+  }
+  if (targets.length > 0) {
+    return !!recordFlockId && targets.includes(recordFlockId);
+  }
+  return true;
+}
+
+/** سهم هر شریک از یک هزینه — کاملاً تفکیک‌شده بر اساس گله یا شرکای مشخص‌شده در همان سند */
 export function expenseShares(s: AppState, exp: Expense): Record<string, number> {
-  const partners = s.partners;
   const total = num(exp.amount);
   const out: Record<string, number> = {};
-  if (!partners.length) return out;
+  if (total === 0) return out;
+
+  const allocByMap = (weights: Record<string, number>) => {
+    const entries = Object.entries(weights).filter(([, v]) => num(v) > 0);
+    const sumW = entries.reduce((a, [, v]) => a + num(v), 0);
+    if (sumW <= 0) return false;
+    entries.forEach(([pid, w]) => {
+      out[pid] = (total * num(w)) / sumW;
+    });
+    return true;
+  };
 
   if (exp.split === 'custom' && exp.shares) {
-    if (exp.shareMode === 'unit') {
-      const sumUnits = partners.reduce((a, p) => a + num(exp.shares?.[p.id]), 0);
-      partners.forEach((p) => {
-        out[p.id] = sumUnits > 0 ? (total * num(exp.shares?.[p.id])) / sumUnits : 0;
-      });
-    } else {
-      const sumPct = partners.reduce((a, p) => a + num(exp.shares?.[p.id]), 0);
-      partners.forEach((p) => {
-        out[p.id] = sumPct > 0 ? (total * num(exp.shares?.[p.id])) / sumPct : 0;
-      });
+    if (allocByMap(exp.shares)) return out;
+  }
+
+  if (exp.split === 'single') {
+    if (exp.paidBy && exp.paidBy !== 'fund') {
+      out[exp.paidBy] = total;
+      return out;
     }
-  } else if (exp.split === 'equal') {
-    partners.forEach((p) => {
-      out[p.id] = total / partners.length;
-    });
-  } else if (exp.split === 'single') {
-    partners.forEach((p) => {
-      out[p.id] = p.id === exp.paidBy ? total : 0;
-    });
-  } else {
-    // تقسیم بر اساس سهم شراکت: اگر هزینه متعلق به گله خاصی است، از درصد سهام همان گله استفاده می‌شود
+  }
+
+  if (exp.split === 'equal') {
+    // تقسیم مساوی فقط بین شرکای همان گله (نه همه شرکای مزرعه!)
     if (exp.flockId) {
       const fShares = flockSharePercents(s, exp.flockId);
-      if (Object.keys(fShares).length) {
-        partners.forEach((p) => {
-          out[p.id] = (total * (fShares[p.id] || 0)) / 100;
+      const memberIds = Object.keys(fShares).filter((pid) => num(fShares[pid]) > 0);
+      if (memberIds.length > 0) {
+        memberIds.forEach((pid) => {
+          out[pid] = total / memberIds.length;
         });
         return out;
       }
     }
-    const t = totalShare(s);
-    if (t <= 0) {
-      partners.forEach((p) => {
-        out[p.id] = total / partners.length;
-      });
-    } else {
-      partners.forEach((p) => {
-        out[p.id] = (total * num(p.share)) / t;
+    if (exp.shares) {
+      const ids = Object.keys(exp.shares).filter((pid) => num(exp.shares?.[pid]) > 0);
+      if (ids.length > 0) {
+        ids.forEach((pid) => {
+          out[pid] = total / ids.length;
+        });
+        return out;
+      }
+    }
+    if (s.partners.length > 0) {
+      s.partners.forEach((p) => {
+        out[p.id] = total / s.partners.length;
       });
     }
+    return out;
+  }
+
+  // حالت استاندارد 'share':
+  // ۱. اگر گله انتخاب شده است، سهم شرکای همان گله مبناست
+  if (exp.flockId) {
+    const fShares = flockSharePercents(s, exp.flockId);
+    if (Object.keys(fShares).length > 0 && allocByMap(fShares)) {
+      return out;
+    }
+  }
+
+  // ۲. اگر خارج از گله است و سهم شرکا روی خود هزینه ثبت شده، فقط همان شرکا سهم می‌برند
+  if (exp.shares && Object.keys(exp.shares).length > 0) {
+    if (allocByMap(exp.shares)) return out;
+  }
+
+  // ۳. اسناد قدیمی بدون گله و بدون جدول سهم: به جای نشت از سایر شرکای جدید، تقسیم مساوی روی شرکای فعال
+  if (s.partners.length > 0) {
+    s.partners.forEach((p) => {
+      out[p.id] = total / s.partners.length;
+    });
   }
   return out;
 }
@@ -1565,8 +1653,7 @@ export function expenseShares(s: AppState, exp: Expense): Record<string, number>
 export function filterExpenses(s: AppState, f: ExpenseFilter = {}): Expense[] {
   let list = s.expenses.slice();
   if (f.cat) list = list.filter((e) => e.category === f.cat);
-  if (f.flockId) list = list.filter((e) => e.flockId === f.flockId);
-  if (f.flockIds && f.flockIds.length) list = list.filter((e) => e.flockId && f.flockIds!.includes(e.flockId));
+  list = list.filter((e) => matchFlockScope(e.flockId, f));
   if (f.partnerId) list = list.filter((e) => e.paidBy === f.partnerId);
   if (f.from) list = list.filter((e) => J.jdn(e.date) >= J.jdn(f.from));
   if (f.to) list = list.filter((e) => J.jdn(e.date) <= J.jdn(f.to));
@@ -1584,15 +1671,11 @@ export function filterExpenses(s: AppState, f: ExpenseFilter = {}): Expense[] {
 
 export function totals(s: AppState, filter: ExpenseFilter = {}): Totals {
   const exps = filterExpenses(s, filter);
-  let sales = s.sales.slice();
-  if (filter.flockId) sales = sales.filter((x) => x.flockId === filter.flockId);
-  if (filter.flockIds && filter.flockIds.length) sales = sales.filter((x) => x.flockId && filter.flockIds!.includes(x.flockId));
+  let sales = s.sales.filter((x) => matchFlockScope(x.flockId, filter));
   if (filter.from) sales = sales.filter((x) => J.jdn(x.date) >= J.jdn(filter.from!));
   if (filter.to) sales = sales.filter((x) => J.jdn(x.date) <= J.jdn(filter.to!));
 
-  let txs = s.transactions.slice();
-  if (filter.flockId) txs = txs.filter((t) => t.flockId === filter.flockId);
-  if (filter.flockIds && filter.flockIds.length) txs = txs.filter((t) => t.flockId && filter.flockIds!.includes(t.flockId));
+  let txs = s.transactions.filter((t) => matchFlockScope(t.flockId, filter));
   if (filter.from) txs = txs.filter((t) => J.jdn(t.date) >= J.jdn(filter.from!));
   if (filter.to) txs = txs.filter((t) => J.jdn(t.date) <= J.jdn(filter.to!));
 
@@ -1769,24 +1852,15 @@ export interface OpenItem {
 
 /** فاکتورهای باز: مبلغ فاکتور منهای دریافت/پرداخت‌های مرتبط */
 export function openItems(s: AppState, filter: ExpenseFilter = {}): OpenItem[] {
-  const targetFlockIds: string[] = [];
-  if (filter.flockId) targetFlockIds.push(filter.flockId);
-  if (filter.flockIds?.length) {
-    filter.flockIds.forEach((id) => {
-      if (!targetFlockIds.includes(id)) targetFlockIds.push(id);
-    });
-  }
-
   const paidByTx: Record<string, number> = {};
   s.payments.forEach((p) => {
     if (!p.transactionId) return;
     paidByTx[p.transactionId] = (paidByTx[p.transactionId] || 0) + num(p.amount);
   });
 
-  let txList = s.transactions.filter((t) => t.type === 'sale' || t.type === 'purchase');
-  if (targetFlockIds.length) {
-    txList = txList.filter((t) => t.flockId && targetFlockIds.includes(t.flockId));
-  }
+  let txList = s.transactions.filter(
+    (t) => (t.type === 'sale' || t.type === 'purchase') && matchFlockScope(t.flockId, filter),
+  );
   if (filter.from) txList = txList.filter((t) => J.jdn(t.date) >= J.jdn(filter.from!));
   if (filter.to) txList = txList.filter((t) => J.jdn(t.date) <= J.jdn(filter.to!));
 
@@ -1856,22 +1930,14 @@ export function receivables(s: AppState, filter: ExpenseFilter = {}): Receivable
 
 /** جریان نقدی ماهانه بر اساس اسناد دریافت/پرداخت */
 export function cashSeries(s: AppState, n = 6, filter: ExpenseFilter = {}) {
-  const targetFlockIds: string[] = [];
-  if (filter.flockId) targetFlockIds.push(filter.flockId);
-  if (filter.flockIds?.length) {
-    filter.flockIds.forEach((id) => {
-      if (!targetFlockIds.includes(id)) targetFlockIds.push(id);
-    });
-  }
-  const txIds = targetFlockIds.length
-    ? new Set(s.transactions.filter((t) => t.flockId && targetFlockIds.includes(t.flockId)).map((t) => t.id))
-    : null;
+  const txFlockMap = new Map(s.transactions.map((t) => [t.id, t.flockId || '']));
 
   return J.lastMonths(n).map((m) => {
-    let list = s.payments.filter((p) => p.date.slice(0, 7) === m.key);
-    if (txIds) {
-      list = list.filter((p) => p.transactionId && txIds.has(p.transactionId));
-    }
+    const list = s.payments.filter((p) => {
+      if (p.date.slice(0, 7) !== m.key) return false;
+      const pFlockId = p.transactionId ? (txFlockMap.get(p.transactionId) ?? p.flockId ?? '') : (p.flockId || '');
+      return matchFlockScope(pFlockId, filter);
+    });
     return {
       key: m.key,
       label: m.label,
@@ -2020,24 +2086,10 @@ export function byCategory(s: AppState, filter: ExpenseFilter = {}): CategorySli
 }
 
 export function monthlySeries(s: AppState, n = 6, filter: ExpenseFilter = {}) {
-  const targetFlockIds: string[] = [];
-  if (filter.flockId) targetFlockIds.push(filter.flockId);
-  if (filter.flockIds?.length) {
-    filter.flockIds.forEach((id) => {
-      if (!targetFlockIds.includes(id)) targetFlockIds.push(id);
-    });
-  }
-
   return J.lastMonths(n).map((m) => {
-    let e = s.expenses.filter((x) => x.date.slice(0, 7) === m.key);
-    let sa = s.sales.filter((x) => x.date.slice(0, 7) === m.key);
-    let txs = s.transactions.filter((t) => t.date.slice(0, 7) === m.key);
-
-    if (targetFlockIds.length) {
-      e = e.filter((x) => x.flockId && targetFlockIds.includes(x.flockId));
-      sa = sa.filter((x) => x.flockId && targetFlockIds.includes(x.flockId));
-      txs = txs.filter((t) => t.flockId && targetFlockIds.includes(t.flockId));
-    }
+    const e = s.expenses.filter((x) => x.date.slice(0, 7) === m.key && matchFlockScope(x.flockId, filter));
+    const sa = s.sales.filter((x) => x.date.slice(0, 7) === m.key && matchFlockScope(x.flockId, filter));
+    const txs = s.transactions.filter((t) => t.date.slice(0, 7) === m.key && matchFlockScope(t.flockId, filter));
 
     const tx = sumTransactions(txs);
     return {
@@ -2163,49 +2215,138 @@ export function flockStats(s: AppState, id: string): FlockStats | null {
   };
 }
 
-export function settlement(s: AppState, filter: ExpenseFilter = {}): Settlement {
+function calcSettlementCore(
+  s: AppState,
+  filter: ExpenseFilter = {},
+  includeExpectedSurplus = true,
+): Settlement {
+  const isOnlyGeneral = !!(filter.onlyGeneral || filter.flockId === '__general__');
   const targetFlockIds: string[] = [];
-  if (filter.flockId) targetFlockIds.push(filter.flockId);
-  if (filter.flockIds?.length) {
-    filter.flockIds.forEach((id) => {
-      if (!targetFlockIds.includes(id)) targetFlockIds.push(id);
-    });
+  if (!isOnlyGeneral) {
+    if (filter.flockId) targetFlockIds.push(filter.flockId);
+    if (filter.flockIds?.length) {
+      filter.flockIds.forEach((id) => {
+        if (!targetFlockIds.includes(id)) targetFlockIds.push(id);
+      });
+    }
   }
+
+  const txFlockMap = new Map(s.transactions.map((t) => [t.id, t.flockId || '']));
 
   const exps = filterExpenses(s, filter);
   const totalExp = sum(exps, 'amount');
 
   // معاملات در همان بازه فیلتر و گله‌ها
-  let txs = s.transactions.slice();
-  if (targetFlockIds.length) {
-    txs = txs.filter((t) => t.flockId && targetFlockIds.includes(t.flockId));
-  }
+  let txs = s.transactions.filter((t) => matchFlockScope(t.flockId, filter));
   if (filter.from) txs = txs.filter((t) => J.jdn(t.date) >= J.jdn(filter.from!));
   if (filter.to) txs = txs.filter((t) => J.jdn(t.date) <= J.jdn(filter.to!));
 
   // فروش‌های مستقیم
-  let sales = s.sales.slice();
-  if (targetFlockIds.length) {
-    sales = sales.filter((x) => x.flockId && targetFlockIds.includes(x.flockId));
-  }
+  let sales = s.sales.filter((x) => matchFlockScope(x.flockId, filter));
   if (filter.from) sales = sales.filter((x) => J.jdn(x.date) >= J.jdn(filter.from!));
   if (filter.to) sales = sales.filter((x) => J.jdn(x.date) <= J.jdn(filter.to!));
 
-  const txIds = targetFlockIds.length ? new Set(txs.map((t) => t.id)) : null;
-
+  // دریافت‌ها و پرداخت‌های مرتبط با همین دامنه (گله / خارج از گله / کل)
   const payments = s.payments.filter((p) => {
     if (filter.from && J.jdn(p.date) < J.jdn(filter.from)) return false;
     if (filter.to && J.jdn(p.date) > J.jdn(filter.to)) return false;
-    if (txIds && p.transactionId && !txIds.has(p.transactionId)) return false;
-    return true;
+    const pFlockId = p.transactionId ? (txFlockMap.get(p.transactionId) ?? p.flockId ?? '') : (p.flockId || '');
+    return matchFlockScope(pFlockId, filter);
   });
   const cashIn = payments.filter((p) => p.kind === 'in').reduce((a, p) => a + num(p.amount), 0);
   const cashOut = payments.filter((p) => p.kind === 'out').reduce((a, p) => a + num(p.amount), 0);
 
-  const txTotals = sumTransactions(txs);
-  const totalSalesRevenue = sum(sales, 'amount') + txTotals.revenue;
+  // آورده‌ها و برداشت‌های همین دامنه
+  let contributions = s.contributions.filter((c) => matchFlockScope(c.flockId, filter));
+  if (filter.from) contributions = contributions.filter((c) => J.jdn(c.date) >= J.jdn(filter.from!));
+  if (filter.to) contributions = contributions.filter((c) => J.jdn(c.date) <= J.jdn(filter.to!));
 
-  const rows: SettlementRow[] = s.partners.map((p) => {
+  // انتقال‌های همین دامنه
+  let transfers = s.transfers.filter((t) => matchFlockScope(t.flockId, filter));
+  if (filter.from) transfers = transfers.filter((t) => J.jdn(t.date) >= J.jdn(filter.from!));
+  if (filter.to) transfers = transfers.filter((t) => J.jdn(t.date) <= J.jdn(filter.to!));
+
+  // استخراج دقیق شرکای مجاز در دامنه انتخابی (جلوگیری مطلق از ورود شرکای گله‌های دیگر)
+  const includedPartnerIds = new Set<string>();
+
+  if (targetFlockIds.length > 0) {
+    targetFlockIds.forEach((fid) => {
+      const f = flockById(s, fid);
+      (f?.shares || []).forEach((sh) => {
+        if (num(sh.units) > 0 || num(sh.percent) > 0) {
+          includedPartnerIds.add(sh.partnerId);
+        }
+      });
+    });
+  } else if (!isOnlyGeneral) {
+    // حالت کل مزرعه: تمام شرکای عضو هر یک از گله‌ها + شرکای فعال در اسناد
+    s.flocks.forEach((f) => {
+      (f.shares || []).forEach((sh) => {
+        if (num(sh.units) > 0 || num(sh.percent) > 0) includedPartnerIds.add(sh.partnerId);
+      });
+    });
+  }
+
+  // ثبت هر شریکی که واقعاً در اسناد همین دامنه حضور مالی دارد
+  exps.forEach((e) => {
+    const map = expenseShares(s, e);
+    Object.entries(map).forEach(([pid, amt]) => {
+      if (Math.abs(num(amt)) > 0) includedPartnerIds.add(pid);
+    });
+    if (e.paidBy && e.paidBy !== 'fund') includedPartnerIds.add(e.paidBy);
+  });
+  txs.forEach((t) => {
+    if (t.shares && t.shares.length > 0) {
+      t.shares.forEach((sh) => {
+        if (num(sh.amount) !== 0 || num(sh.percent) > 0) includedPartnerIds.add(sh.partnerId);
+      });
+    } else if (t.flockId) {
+      const fShares = flockSharePercents(s, t.flockId);
+      Object.entries(fShares).forEach(([pid, pct]) => {
+        if (pct > 0) includedPartnerIds.add(pid);
+      });
+    }
+  });
+  sales.forEach((sa) => {
+    if (sa.shares && Object.keys(sa.shares).length > 0) {
+      Object.entries(sa.shares).forEach(([pid, v]) => {
+        if (num(v) > 0) includedPartnerIds.add(pid);
+      });
+    } else if (sa.flockId) {
+      const fShares = flockSharePercents(s, sa.flockId);
+      Object.entries(fShares).forEach(([pid, pct]) => {
+        if (pct > 0) includedPartnerIds.add(pid);
+      });
+    }
+  });
+  contributions.forEach((c) => {
+    if (c.partnerId) includedPartnerIds.add(c.partnerId);
+  });
+  payments.forEach((pay) => {
+    if (pay.kind === 'out' && pay.payerId) includedPartnerIds.add(pay.payerId);
+    if (pay.kind === 'in' && pay.accountType === 'partner' && pay.partnerId) {
+      includedPartnerIds.add(pay.partnerId);
+    }
+  });
+  transfers.forEach((tr) => {
+    const from = accountById(s, tr.fromAccountId);
+    const to = accountById(s, tr.toAccountId);
+    if (from?.kind === 'جیب شریک' && from.partnerId) includedPartnerIds.add(from.partnerId);
+    if (to?.kind === 'جیب شریک' && to.partnerId) includedPartnerIds.add(to.partnerId);
+  });
+
+  // اگر کل مزرعه انتخاب شده و هنوز هیچ سندی/سهمی ثبت نشده بود
+  const activePartnerList =
+    targetFlockIds.length === 0 && !isOnlyGeneral && includedPartnerIds.size === 0
+      ? s.partners
+      : s.partners.filter((p) => includedPartnerIds.has(p.id));
+
+  const rawFlockShares =
+    targetFlockIds.length === 1 ? flockSharePercents(s, targetFlockIds[0]) : null;
+  const singleFlockShares =
+    rawFlockShares && Object.keys(rawFlockShares).length > 0 ? rawFlockShares : null;
+
+  const rawRows: SettlementRow[] = activePartnerList.map((p) => {
     let shareExp = 0;
     let paidDirect = 0;
     exps.forEach((e) => {
@@ -2216,31 +2357,34 @@ export function settlement(s: AppState, filter: ExpenseFilter = {}): Settlement 
     // سهم از فروش‌های مستقیم s.sales
     let shareSalesRevenue = 0;
     sales.forEach((sa) => {
-      if (sa.flockId) {
+      if (sa.shares && Object.keys(sa.shares).length > 0) {
+        const entries = Object.entries(sa.shares).filter(([, v]) => num(v) > 0);
+        const sumW = entries.reduce((a, [, v]) => a + num(v), 0);
+        const w = num(sa.shares[p.id]);
+        if (sumW > 0 && w > 0) {
+          shareSalesRevenue += (num(sa.amount) * w) / sumW;
+        }
+      } else if (sa.flockId) {
         const fPct = flockSharePercents(s, sa.flockId)[p.id] || 0;
         shareSalesRevenue += (num(sa.amount) * fPct) / 100;
-      } else {
-        const tShare = totalShare(s);
-        const pPct = tShare > 0 ? (num(p.share) / tShare) * 100 : 100 / (s.partners.length || 1);
-        shareSalesRevenue += (num(sa.amount) * pPct) / 100;
+      } else if (activePartnerList.length > 0) {
+        shareSalesRevenue += num(sa.amount) / activePartnerList.length;
       }
     });
 
-    // سهم شریک از خرید و فروش هر معامله
+    // سهم شریک از خرید و فروش هر معامله — اگر معامله سهم اختصاصی دارد فقط همان شرکا سهم می‌برند (جلوگیری از دوباره‌شماری)
     let shareBuy = 0;
     let shareSell = 0;
     txs.forEach((t) => {
-      const sh = (t.shares || []).find((x) => x.partnerId === p.id);
       let amt = 0;
-      if (sh) {
-        amt = num(sh.amount);
+      if (t.shares && t.shares.length > 0) {
+        const sh = t.shares.find((x) => x.partnerId === p.id);
+        amt = sh ? num(sh.amount) : 0;
       } else if (t.flockId) {
         const fPct = flockSharePercents(s, t.flockId)[p.id] || 0;
         amt = (num(t.total) * fPct) / 100;
-      } else {
-        const tShare = totalShare(s);
-        const pPct = tShare > 0 ? (num(p.share) / tShare) * 100 : 100 / (s.partners.length || 1);
-        amt = (num(t.total) * pPct) / 100;
+      } else if (activePartnerList.length > 0) {
+        amt = num(t.total) / activePartnerList.length;
       }
 
       if (t.type === 'purchase') shareBuy += amt;
@@ -2253,50 +2397,8 @@ export function settlement(s: AppState, filter: ExpenseFilter = {}): Settlement 
     const shareExpenseTotal = shareExp + shareBuy;
     const shareProfit = shareRevenue - shareExpenseTotal;
 
-    // درصد سهم نمایشی بر اساس گله یا میانگین
-    let effectiveShare = 0;
-    if (targetFlockIds.length === 1) {
-      const fShares = flockSharePercents(s, targetFlockIds[0]);
-      effectiveShare = fShares[p.id] != null ? fShares[p.id] : (num(p.share) || 0);
-    } else if (targetFlockIds.length > 1) {
-      if (totalSalesRevenue > 0 && shareRevenue > 0) {
-        effectiveShare = (shareRevenue / totalSalesRevenue) * 100;
-      } else {
-        let sumP = 0;
-        let count = 0;
-        targetFlockIds.forEach((fid) => {
-          const sh = flockSharePercents(s, fid)[p.id];
-          if (sh != null) {
-            sumP += sh;
-            count++;
-          }
-        });
-        effectiveShare = count > 0 ? sumP / count : (num(p.share) || 0);
-      }
-    } else {
-      if (totalSalesRevenue > 0 && shareRevenue > 0) {
-        effectiveShare = (shareRevenue / totalSalesRevenue) * 100;
-      } else {
-        const flocksWithShares = s.flocks.filter((f) => f.shares && f.shares.length > 0);
-        if (flocksWithShares.length > 0) {
-          let sumP = 0;
-          let count = 0;
-          flocksWithShares.forEach((f) => {
-            const sh = flockSharePercents(s, f.id)[p.id];
-            if (sh != null) {
-              sumP += sh;
-              count++;
-            }
-          });
-          effectiveShare = count > 0 ? sumP / count : (num(p.share) || 0);
-        } else {
-          effectiveShare = num(p.share) || 0;
-        }
-      }
-    }
-
     const capital = sum(
-      s.contributions.filter((c) => c.partnerId === p.id),
+      contributions.filter((c) => c.partnerId === p.id),
       'amount',
     );
     const shareTx = shareSell - shareBuy;
@@ -2312,12 +2414,14 @@ export function settlement(s: AppState, filter: ExpenseFilter = {}): Settlement 
     });
 
     // اثر انتقال بین حساب‌ها: پول از جیب شریک خارج یا به آن وارد شود
-    s.transfers.forEach((t) => {
+    transfers.forEach((t) => {
       const from = accountById(s, t.fromAccountId);
       const to = accountById(s, t.toAccountId);
       if (from?.kind === 'جیب شریک' && from.partnerId === p.id) paidOut += num(t.amount);
       if (to?.kind === 'جیب شریک' && to.partnerId === p.id) received += num(t.amount);
     });
+
+    const effectiveShare = singleFlockShares ? (singleFlockShares[p.id] ?? 0) : 0;
 
     return {
       id: p.id,
@@ -2339,9 +2443,93 @@ export function settlement(s: AppState, filter: ExpenseFilter = {}): Settlement 
     };
   });
 
-  const surplus = rows.reduce((a, r) => a + r.balance, 0);
-  const txNet = rows.reduce((a, r) => a + r.shareTx, 0);
-  return { rows, totalExp, surplus, txNet, cashIn, cashOut, cashBalance: cashIn - cashOut };
+  // محاسبه درصد سهم موثر تجمیعی وقتی بیش از یک گله یا کل مزرعه انتخاب شده است (بدون رجوع به سهم سراسری منسوخ)
+  if (!singleFlockShares && rawRows.length > 0) {
+    const turnovers = rawRows.map(
+      (r) => Math.abs(r.shareRevenue) + Math.abs(r.shareExpenseTotal) + Math.abs(r.capital),
+    );
+    const totalTurnover = turnovers.reduce((a, b) => a + b, 0);
+    if (totalTurnover > 0) {
+      rawRows.forEach((r, idx) => {
+        r.share = (turnovers[idx] / totalTurnover) * 100;
+      });
+    } else {
+      const flocksForShareAvg = (targetFlockIds.length > 0
+        ? targetFlockIds.map((fid) => flockById(s, fid)).filter(Boolean)
+        : isOnlyGeneral
+          ? []
+          : s.flocks
+      ).filter((f) => f && f.shares && f.shares.length > 0);
+
+      if (flocksForShareAvg.length > 0) {
+        rawRows.forEach((r) => {
+          let sumP = 0;
+          flocksForShareAvg.forEach((f) => {
+            if (f) sumP += flockSharePercents(s, f.id)[r.id] || 0;
+          });
+          r.share = sumP / flocksForShareAvg.length;
+        });
+      } else {
+        rawRows.forEach((r) => {
+          r.share = 100 / rawRows.length;
+        });
+      }
+    }
+  }
+
+  const surplus = rawRows.reduce((a, r) => a + r.balance, 0);
+  const txNet = rawRows.reduce((a, r) => a + r.shareTx, 0);
+
+  // محاسبه دقیق سهم مورد انتظار هر شریک از مازاد صندوق به تفکیک هر گله
+  if (singleFlockShares) {
+    rawRows.forEach((r) => {
+      r.expectedShareBalance = (surplus * r.share) / 100;
+    });
+  } else if (includeExpectedSurplus && rawRows.length > 0) {
+    const expectedMap: Record<string, number> = {};
+    if (isOnlyGeneral) {
+      rawRows.forEach((r) => {
+        expectedMap[r.id] = (surplus * r.share) / 100;
+      });
+    } else {
+      const subFlockIds = targetFlockIds.length > 0
+        ? targetFlockIds
+        : Array.from(
+            new Set([
+              ...s.flocks.map((f) => f.id),
+              ...s.transactions.map((t) => t.flockId).filter(Boolean),
+              ...s.expenses.map((e) => e.flockId).filter(Boolean),
+            ]),
+          );
+
+      subFlockIds.forEach((fid) => {
+        const sub = calcSettlementCore(s, { flockId: fid, from: filter.from, to: filter.to }, false);
+        sub.rows.forEach((sr) => {
+          expectedMap[sr.id] = (expectedMap[sr.id] || 0) + (sub.surplus * sr.share) / 100;
+        });
+      });
+
+      if (targetFlockIds.length === 0) {
+        const genSub = calcSettlementCore(
+          s,
+          { onlyGeneral: true, from: filter.from, to: filter.to },
+          false,
+        );
+        genSub.rows.forEach((sr) => {
+          expectedMap[sr.id] = (expectedMap[sr.id] || 0) + (genSub.surplus * sr.share) / 100;
+        });
+      }
+    }
+    rawRows.forEach((r) => {
+      r.expectedShareBalance = expectedMap[r.id] ?? (surplus * r.share) / 100;
+    });
+  }
+
+  return { rows: rawRows, totalExp, surplus, txNet, cashIn, cashOut, cashBalance: cashIn - cashOut };
+}
+
+export function settlement(s: AppState, filter: ExpenseFilter = {}): Settlement {
+  return calcSettlementCore(s, filter, true);
 }
 
 export function alerts(s: AppState): AlertItem[] {
@@ -2502,7 +2690,12 @@ export interface Transfer {
 
 export function suggestTransfers(rows: Settlement['rows'], surplus = 0): Transfer[] {
   const bal = rows
-    .map((r) => ({ name: r.name, v: r.balance - (surplus * num(r.share)) / 100 }))
+    .map((r) => ({
+      name: r.name,
+      v:
+        r.balance -
+        (r.expectedShareBalance != null ? r.expectedShareBalance : (surplus * num(r.share)) / 100),
+    }))
     .filter((r) => Math.abs(r.v) > 1000);
 
   const debtors = bal.filter((r) => r.v < 0).sort((a, b) => a.v - b.v);

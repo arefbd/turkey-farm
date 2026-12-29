@@ -32,11 +32,14 @@ export function Reports() {
   const [reportTab, setReportTab] = useState<ReportTab>('pnl');
   const [period, setPeriod] = useState<Period>('all');
   const [selectedFlockIds, setSelectedFlockIds] = useState<string[]>([]);
+  const [onlyGeneral, setOnlyGeneral] = useState<boolean>(false);
   const [isMultiMode, setIsMultiMode] = useState<boolean>(false);
 
   const filter: ExpenseFilter = useMemo(() => {
     const f: ExpenseFilter = {};
-    if (selectedFlockIds.length === 1) {
+    if (onlyGeneral) {
+      f.onlyGeneral = true;
+    } else if (selectedFlockIds.length === 1) {
       f.flockId = selectedFlockIds[0];
     } else if (selectedFlockIds.length > 1) {
       f.flockIds = selectedFlockIds;
@@ -73,12 +76,13 @@ export function Reports() {
     period
   ];
 
-  const flockFilterLabel =
-    selectedFlockIds.length === 0
+  const flockFilterLabel = onlyGeneral
+    ? 'خارج از گله (عمومی مزرعه)'
+    : selectedFlockIds.length === 0
       ? 'کل مزرعه (همه گله‌ها)'
       : selectedFlockIds.length === 1
-      ? `گله ${selectedFlock?.name || ''}`
-      : `مجموع ${selectedFlockIds.length} گله انتخابی`;
+        ? `گله ${selectedFlock?.name || ''}`
+        : `مجموع ${selectedFlockIds.length} گله انتخابی`;
 
   /* ------------------- محاسبات ترازنامه تلفیقی ------------------- */
   const balanceSheet = useMemo(() => {
@@ -397,14 +401,28 @@ export function Reports() {
         <div className="subnav-scroll" style={{ paddingBottom: 4, marginTop: 10 }}>
           <button
             type="button"
-            className={`btn sm ${selectedFlockIds.length === 0 ? 'primary' : ''}`}
-            onClick={() => setSelectedFlockIds([])}
+            className={`btn sm ${!onlyGeneral && selectedFlockIds.length === 0 ? 'primary' : ''}`}
+            onClick={() => {
+              setOnlyGeneral(false);
+              setSelectedFlockIds([]);
+            }}
             style={{ borderRadius: 20 }}
           >
             🌐 همه گله‌ها (کل مزرعه)
           </button>
+          <button
+            type="button"
+            className={`btn sm ${onlyGeneral ? 'primary' : ''}`}
+            onClick={() => {
+              setOnlyGeneral(true);
+              setSelectedFlockIds([]);
+            }}
+            style={{ borderRadius: 20 }}
+          >
+            🏢 خارج از گله (عمومی)
+          </button>
           {s.flocks.map((f) => {
-            const isSelected = selectedFlockIds.includes(f.id);
+            const isSelected = !onlyGeneral && selectedFlockIds.includes(f.id);
             return (
               <button
                 key={f.id}
@@ -416,6 +434,7 @@ export function Reports() {
                   background: isSelected ? undefined : '#FFF',
                 }}
                 onClick={() => {
+                  setOnlyGeneral(false);
                   if (isMultiMode) {
                     if (isSelected) {
                       setSelectedFlockIds(selectedFlockIds.filter((id) => id !== f.id));
@@ -1080,11 +1099,13 @@ export function Reports() {
             <SectionHead
               title="تقسیم سود و زیان بین شرکا"
               sub={
-                selectedFlockIds.length === 1
-                  ? `بر اساس سهم واقعی شرکا در ${flockFilterLabel}`
-                  : selectedFlockIds.length > 1
-                  ? `بر اساس سهم شرکا در ${flockFilterLabel}`
-                  : 'بر اساس درصد سهام شرکا در کل مزرعه'
+                onlyGeneral
+                  ? 'بر اساس سهم ثبت‌شده در معاملات و هزینه‌های خارج از گله'
+                  : selectedFlockIds.length === 1
+                    ? `بر اساس سهم واقعی شرکا در ${flockFilterLabel}`
+                    : selectedFlockIds.length > 1
+                      ? `بر اساس سهم شرکا در ${flockFilterLabel}`
+                      : 'بر اساس سهم شرکا در کل مزرعه'
               }
             />
             <div className="tbl-wrap">
@@ -1123,6 +1144,24 @@ export function Reports() {
                       </td>
                     </tr>
                   ))}
+                  {settle.rows.length > 0 && (
+                    <tr style={{ background: 'var(--surface-sunken)', fontWeight: 700 }}>
+                      <td>جمع کل:</td>
+                      <td>{pct(settle.rows.reduce((a, r) => a + r.share, 0), 1)}</td>
+                      <td className="num-cell">
+                        {n(settle.rows.reduce((a, r) => a + r.shareExpenseTotal, 0))}
+                      </td>
+                      <td className="num-cell" style={{ color: '#059669' }}>
+                        {n(settle.rows.reduce((a, r) => a + r.shareRevenue, 0))}
+                      </td>
+                      <td className="num-cell">
+                        {n(settle.rows.reduce((a, r) => a + r.shareProfit, 0))}
+                      </td>
+                      <td className="num-cell">
+                        {n(settle.rows.reduce((a, r) => a + r.balance, 0))}
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>

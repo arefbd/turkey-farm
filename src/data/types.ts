@@ -105,6 +105,8 @@ export interface PaymentDoc extends Base {
   personId: string;
   /** حساب مقصد/مبدأ از ماژول حساب‌ها */
   accountId: string;
+  /** گله مرتبط (خالی یعنی عمومی / خارج از گله) */
+  flockId?: string;
   amount: number;
   method: PaymentMethod;
   transactionId: string;
@@ -133,6 +135,7 @@ export interface Cheque extends Base {
   personId?: string;
   personName?: string;
   accountId?: string;
+  flockId?: string;
   status: ChequeStatus;
   clearDate?: string;
   destinationAccountId?: string;
@@ -305,6 +308,7 @@ export interface Contribution extends Base {
   partnerId: string;
   date: string;
   amount: number;
+  flockId?: string;
   note: string;
 }
 
@@ -355,6 +359,7 @@ export interface Transfer extends Base {
   date: string;
   fromAccountId: string;
   toAccountId: string;
+  flockId?: string;
   amount: number;
   note: string;
   locked: boolean;
@@ -681,6 +686,8 @@ export interface SettlementRow {
   shareExpenseTotal: number;
   /** سود خالص سهم شریک (درآمد منهای هزینه) */
   shareProfit: number;
+  /** سهم مورد انتظار این شریک از مازاد صندوق بر اساس سهم واقعی او در هر گله */
+  expectedShareBalance?: number;
   balance: number;
 }
 
@@ -740,6 +747,8 @@ export interface ExpenseFilter {
   cat?: string;
   flockId?: string;
   flockIds?: string[];
+  /** فقط موارد بدون گله (خارج از گله / عمومی مزرعه) */
+  onlyGeneral?: boolean;
   partnerId?: string;
   from?: string;
   to?: string;

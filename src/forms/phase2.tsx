@@ -392,18 +392,10 @@ export function PartnershipUnitForm({ id, onClose }: { id?: string; onClose: () 
   const [status, setStatus] = useState<PartnershipUnitStatus>(editing?.status || 'active');
   const [notes, setNotes] = useState(editing?.notes || '');
 
-  // لیست شرکا در قرارداد
+  // لیست شرکا در قرارداد — برای قرارداد جدید از صفر شروع می‌شود و با انتخاب گله خودکار پر می‌گردد
   const [shares, setShares] = useState<Array<{ partnerId: string; percent: number; units: number; initialCapital: number }>>(
     () => {
       if (editing?.shares && editing.shares.length) return [...editing.shares];
-      if (s.partners.length) {
-        return s.partners.map((p) => ({
-          partnerId: p.id,
-          percent: p.share || Math.round(100 / s.partners.length),
-          units: 1,
-          initialCapital: 0,
-        }));
-      }
       return [];
     },
   );
@@ -443,6 +435,14 @@ export function PartnershipUnitForm({ id, onClose }: { id?: string; onClose: () 
     }
     if (shares.length === 0) {
       toast('حداقل یک شریک باید در قرارداد مشارکت ثبت گردد', 'error');
+      return;
+    }
+    if (shareMode === 'percent' && Math.abs(totalSharesValue - 100) > 0.05) {
+      toast(`در حالت درصدی، مجموع سهم شرکا باید دقیقاً ۱۰۰٪ باشد (فعلی: ${n(totalSharesValue, 2)}٪)`, 'error');
+      return;
+    }
+    if (shareMode === 'unit' && totalSharesValue <= 0) {
+      toast('مجموع سهام باید بزرگتر از صفر باشد', 'error');
       return;
     }
 
@@ -518,7 +518,28 @@ export function PartnershipUnitForm({ id, onClose }: { id?: string; onClose: () 
         <div className="field half">
           <label className="lbl">انتساب به موضوع (گله / سالن)</label>
           {scope === 'flock' ? (
-            <select className="input" value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+            <select
+              className="input"
+              value={targetId}
+              onChange={(e) => {
+                const fid = e.target.value;
+                setTargetId(fid);
+                if (fid) {
+                  const fl = s.flocks.find((f) => f.id === fid);
+                  if (fl?.shares?.length) {
+                    setShareMode(fl.shareMode === 'unit' ? 'unit' : 'percent');
+                    setShares(
+                      fl.shares.map((sh) => ({
+                        partnerId: sh.partnerId,
+                        percent: num(sh.percent),
+                        units: num(sh.units) || 1,
+                        initialCapital: 0,
+                      })),
+                    );
+                  }
+                }
+              }}
+            >
               <option value="">انتخاب گله پرورشی...</option>
               {s.flocks.map((f) => (
                 <option key={f.id} value={f.id}>

@@ -26,6 +26,7 @@ export function Dashboard() {
 
   const actives = activeFlocks(s);
   const [selectedFlockId, setSelectedFlockId] = useState<string>('');
+  const [partnerScopeMode, setPartnerScopeMode] = useState<'flock' | 'all'>('flock');
   const active = (selectedFlockId ? s.flocks.find((f) => f.id === selectedFlockId) : null) || actives[0] || null;
   const fs = active ? flockStats(s, active.id) : null;
   const totalAliveAllFlocks = actives.reduce((sum, f) => {
@@ -42,7 +43,10 @@ export function Dashboard() {
   }
   const alerts = getAlerts(s).slice(0, 3);
   const recents = recent(s, 5);
-  const settle = settlement(s);
+  const settle = settlement(
+    s,
+    partnerScopeMode === 'flock' && active ? { flockId: active.id } : {},
+  );
   const cycleDays = s.settings.cycleDays || 120;
 
   const openExpense = () => ui.open(<ExpenseForm onClose={ui.close} />);
@@ -245,13 +249,27 @@ export function Dashboard() {
         </div>
 
         <div className="card">
-          <SectionHead title="سهم شرکا" sub={`${n(s.partners.length)} شریک`} />
+          <SectionHead
+            title={partnerScopeMode === 'flock' && active ? `شرکای ${active.name}` : 'سهم شرکا (کل مزرعه)'}
+            sub={`${n(settle.rows.length)} شریک`}
+            action={
+              active ? (
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  onClick={() => setPartnerScopeMode((m) => (m === 'flock' ? 'all' : 'flock'))}
+                >
+                  {partnerScopeMode === 'flock' ? 'نمایش کل مزرعه' : `فقط ${active.name}`}
+                </button>
+              ) : null
+            }
+          />
           {settle.rows.map((r) => (
             <div key={r.id} style={{ marginBottom: 11 }}>
               <div className="progress-row">
                 <span style={{ width: 74, fontWeight: 700 }}>{r.name.split(' ')[0]}</span>
                 <Bar value={r.share} color={r.color} />
-                <b style={{ width: 38, textAlign: 'end' }}>{n(r.share)}٪</b>
+                <b style={{ width: 46, textAlign: 'end' }}>{n(r.share, 1)}٪</b>
               </div>
               <div className="hint" style={{ marginTop: 3 }}>
                 مانده:{' '}

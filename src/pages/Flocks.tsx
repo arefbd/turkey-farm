@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { useUI } from '../components/Modal';
 import { Icon } from '../components/Icon';
 import { Bar, Chips, Empty, PageHead, Stat } from '../components/ui';
-import { actions, flockStats, num, useApp } from '../data/store';
+import { actions, flockSharePercents, flockStats, num, partnerName, useApp } from '../data/store';
 import { format, today } from '../lib/jalali';
 import { money, n, pct } from '../lib/format';
 import { DailyForm, ExpenseForm, FlockForm, HallForm, SlaughterForm } from '../forms';
@@ -72,13 +72,19 @@ export function Flocks() {
           ui.toast('دوره گله بسته شد');
         }
         if (act === 'del') {
-          const ok = await ui.confirm('این گله و همه رکوردهای آن حذف شود؟', {
-            danger: true,
-            ok: 'حذف',
-          });
+          const recCount = s.daily.filter((d) => d.flockId === id).length;
+          const txCount = s.transactions.filter((t) => t.flockId === id).length;
+          const expCount = s.expenses.filter((e) => e.flockId === id).length;
+          const ok = await ui.confirm(
+            `آیا این گله به همراه ${n(recCount)} ثبت روزانه، ${n(txCount)} معامله و ${n(expCount)} هزینه اختصاصی آن حذف شود؟ سایر گله‌ها دست‌نخورده می‌مانند.`,
+            {
+              danger: true,
+              ok: 'حذف کامل گله',
+            },
+          );
           if (!ok) return;
           actions.removeFlock(id);
-          ui.toast('گله حذف شد');
+          ui.toast('گله و سوابق اختصاصی آن بدون آسیب به سایر گله‌ها حذف شد');
         }
       },
     });
@@ -254,11 +260,26 @@ export function Flocks() {
                       </div>
                     </div>
 
-                    <div className="progress-row" style={{ marginBottom: 12 }}>
+                    <div className="progress-row" style={{ marginBottom: 10 }}>
                       <span>پیشرفت دوره</span>
                       <Bar value={prog} />
                       <b>{pct(prog, 0)}</b>
                     </div>
+
+                    {(() => {
+                      const shMap = flockSharePercents(s, f.id);
+                      const shEntries = Object.entries(shMap).filter(([, v]) => v > 0);
+                      if (!shEntries.length) return null;
+                      return (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 12 }}>
+                          {shEntries.map(([pid, pVal]) => (
+                            <span key={pid} className="badge purple" style={{ fontSize: 11 }}>
+                              {partnerName(s, pid)}: {pct(pVal, 1)}
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()}
 
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <a className="btn sm primary" href={`#/flock/${f.id}`}>

@@ -3,8 +3,14 @@ import { useState } from 'react';
 import { FormModal, Field, type FieldDef, type FormValues } from '../components/Form';
 import { Modal, useUI } from '../components/Modal';
 import { Icon } from '../components/Icon';
-import { Chips, DecimalInput } from '../components/ui';
-import { actions, flockStats, nextCode, num, useApp } from '../data/store';
+import {
+  PartnerShareEditor,
+  rowsFromFlock,
+  toFlockShares,
+  validatePartnerShares,
+  type PartnerShareRow,
+} from '../components/PartnerSharePicker';
+import { actions, flockStats, nextCode, num, partnerName, useApp } from '../data/store';
 import {
   CHICK_AGE_DEFAULT,
   CHICK_TYPES,
@@ -54,12 +60,22 @@ export function ExpenseForm({
   const { toast } = useUI();
   const editing = id ? s.expenses.find((e) => e.id === id) : null;
 
-  const [shareMode, setShareMode] = useState<'percent' | 'unit'>(editing?.shareMode || 'percent');
-  const [shares, setShares] = useState<Record<string, number>>(() => {
-    if (editing?.shares) return { ...editing.shares };
-    const init: Record<string, number> = {};
-    s.partners.forEach((p) => (init[p.id] = num(p.share)));
-    return init;
+  const initFlockId = editing?.flockId ?? preset?.flockId ?? '';
+  const initFlock = initFlockId ? s.flocks.find((f) => f.id === initFlockId) : null;
+
+  const [shareMode, setShareMode] = useState<'percent' | 'unit'>(() => {
+    if (editing?.shareMode) return editing.shareMode;
+    if (initFlock?.shareMode === 'unit') return 'unit';
+    return 'percent';
+  });
+  const [shareRows, setShareRows] = useState<PartnerShareRow[]>(() => {
+    if (editing?.shares && Object.keys(editing.shares).length > 0) {
+      return Object.entries(editing.shares)
+        .filter(([, v]) => num(v) > 0)
+        .map(([partnerId, value]) => ({ partnerId, value: num(value) }));
+    }
+    if (initFlock) return rowsFromFlock(initFlock).rows;
+    return [];
   });
 
   const initial: FormValues = editing
@@ -117,7 +133,7 @@ export function ExpenseForm({
       type: 'select',
       col: 'third',
       options: [
-        { value: '', label: 'عمومی مزرعه' },
+        { value: '', label: 'خارج از گله (عمومی مزرعه)' },
         ...s.flocks.map((f) => ({ value: f.id, label: f.name })),
       ],
     },
@@ -127,22 +143,42 @@ export function ExpenseForm({
       label: 'پرداخت‌کننده',
       type: 'select',
       col: 'half',
-      options: [
-        { value: 'fund', label: 'صندوق مشترک' },
-        ...s.partners.map((p) => ({ value: p.id, label: p.name })),
-      ],
+      options: (values) => {
+        const fid = String(values.flockId || '');
+        const flock = fid ? s.flocks.find((f) => f.id === fid) : null;
+        if (flock?.shares?.length) {
+          const memberIds = new Set(flock.shares.map((sh) => sh.partnerId));
+          const members = s.partners.filter((p) => memberIds.has(p.id));
+          if (members.length > 0) {
+            return [{ value: 'fund', label: 'صندوق مشترک' }].concat(
+              members.map((p) => ({ value: p.id, label: p.name })),
+            );
+          }
+        }
+        return [
+          { value: 'fund', label: 'صندوق مشترک' },
+          ...s.partners.map((p) => ({ value: p.id, label: p.name })),
+        ];
+      },
     },
     {
       name: 'split',
       label: 'نحوه تقسیم بین شرکا',
       type: 'select',
       col: 'half',
-      options: [
-        { value: 'share', label: 'بر اساس سهم شرکا' },
-        { value: 'equal', label: 'مساوی بین همه' },
-        { value: 'custom', label: 'درصد سفارشی' },
-        { value: 'single', label: 'فقط پرداخت‌کننده' },
-      ],
+      options: (values) =>
+        values.flockId
+          ? [
+              { value: 'share', label: 'بر اساس سهم شرکای گله' },
+              { value: 'equal', label: 'مساوی بین شرکای گله' },
+              { value: 'custom', label: 'تعیین دستی برای همین سند' },
+              { value: 'single', label: 'فقط پرداخت‌کننده' },
+            ]
+          : [
+              { value: 'share', label: 'تعیین دستی شرکا (درصدی / سهمی)' },
+              { value: 'equal', label: 'مساوی بین شرکای انتخابی' },
+              { value: 'single', label: 'فقط پرداخت‌کننده' },
+            ],
     },
     { name: 'note', label: 'یادداشت', type: 'textarea', col: 'full' },
   ];
@@ -154,121 +190,184 @@ export function ExpenseForm({
       initial={initial}
       submitText={editing ? 'ذخیره تغییرات' : 'ثبت هزینه'}
       onClose={onClose}
-      onChange={(name, value) => {
+      onChange={(name, value, values) => {
         if (name === 'category') {
           const subs = CAT_MAP[String(value)]?.subs ?? [];
           return { sub: subs[0] ?? '' };
         }
+        if (name === 'flockId') {
+          const fid = String(value || '');
+          const flock = fid ? s.flocks.find((f) => f.id === fid) : null;
+          if (flock) {
+            const loaded = rowsFromFlock(flock);
+            setShareMode(loaded.mode);
+            setShareRows(loaded.rows);
+            const memberIds = new Set(loaded.rows.map((r) => r.partnerId));
+            const curPaidBy = String(values.paidBy || 'fund');
+            return {
+              split: 'share',
+              paidBy: curPaidBy !== 'fund' && !memberIds.has(curPaidBy) ? 'fund' : curPaidBy,
+            };
+          } else {
+            setShareMode('percent');
+            setShareRows([]);
+            return { split: 'share' };
+          }
+        }
+        if (name === 'split' && value === 'custom') {
+          const fid = String(values.flockId || '');
+          const flock = fid ? s.flocks.find((f) => f.id === fid) : null;
+          if (flock && shareRows.length === 0) {
+            const loaded = rowsFromFlock(flock);
+            setShareMode(loaded.mode);
+            setShareRows(loaded.rows);
+          }
+        }
       }}
-      extra={(values, setValue) => (
-        <>
-          <div className="field full" style={{ marginBottom: 8 }}>
-            <label className="lbl">انتخاب از کالاها و محصولات تعریف‌شده (اختیاری)</label>
-            <select
-              className="input"
-              value=""
-              onChange={(e) => {
-                const prod = (s.products || []).find((p) => p.id === e.target.value);
-                if (prod && setValue) {
-                  setValue('title', `خرید ${prod.name}`);
-                  setValue('sub', prod.name);
-                  setValue('unit', prod.unit);
-                  if (prod.defaultPrice && num(values.qty) > 0) {
-                    setValue('amount', num(values.qty) * num(prod.defaultPrice));
-                  }
-                  toast(`کالای «${prod.name}» بازخوانی شد`);
-                }
+      extra={(values, setValue) => {
+        const curFlockId = String(values.flockId || '');
+        const curFlock = curFlockId ? s.flocks.find((f) => f.id === curFlockId) : null;
+        const curSplit = String(values.split || 'share');
+        const curAmt = num(values.amount);
+
+        let partnerWidget = null;
+        if (curSplit === 'single') {
+          partnerWidget = (
+            <div
+              className="field full"
+              style={{
+                background: '#F5F3FF',
+                border: '1px solid #DDD6FE',
+                borderRadius: 10,
+                padding: '10px 14px',
+                fontSize: 13,
               }}
             >
-              <option value="">انتخاب سریع از کاتالوگ کالاها و محصولات...</option>
-              {(s.products || [])
-                .filter((p) => p.active !== false)
-                .map((p) => (
-                  <option key={p.id} value={p.id}>
-                    [{p.category}] {p.name} ({p.unit})
-                  </option>
-                ))}
-            </select>
-          </div>
-
-          {values.split === 'custom' ? (
-            <div className="field full" style={{ marginTop: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
-                <label className="lbl" style={{ margin: 0 }}>
-                  سهم شرکا در این هزینه ({shareMode === 'unit' ? 'نسبتی / سهمی' : 'درصدی'})
-                </label>
-                <Chips
-                  items={[
-                    { value: 'percent', label: 'درصدی (٪)' },
-                    { value: 'unit', label: 'نسبتی (سهمی)' },
-                  ]}
-                  active={shareMode}
-                  onPick={(v) => setShareMode(v as 'percent' | 'unit')}
-                />
-              </div>
-              <div className="form-grid">
-                {s.partners.map((p) => {
-                  const val = num(shares[p.id]);
-                  const sumVal = s.partners.reduce((a, x) => a + num(shares[x.id]), 0);
-                  const effectivePct =
-                    shareMode === 'unit' ? (sumVal > 0 ? (val / sumVal) * 100 : 0) : val;
-                  const totalAmt = num(values.amount);
-                  const shareAmt =
-                    sumVal > 0 ? (totalAmt * val) / (shareMode === 'unit' ? sumVal : 100) : 0;
-
-                  return (
-                    <div className="field" key={p.id}>
-                      <label className="lbl">
-                        {p.name} {shareMode === 'unit' ? '(تعداد سهم)' : '(درصد)'}
-                      </label>
-                      <DecimalInput
-                        min={0}
-                        max={shareMode === 'unit' ? undefined : 100}
-                        value={shares[p.id]}
-                        placeholder={shareMode === 'unit' ? 'سهم' : 'درصد'}
-                        onChange={(val) =>
-                          setShares((prev) => ({ ...prev, [p.id]: val }))
-                        }
-                      />
-                      <div className="hint" style={{ fontSize: 11 }}>
-                        {shareMode === 'unit' && sumVal > 0 ? (
-                          <span style={{ color: 'var(--brand)', display: 'block' }}>
-                            {n(val)} از {n(sumVal)} سهم ({n(effectivePct, 1)}٪)
-                          </span>
-                        ) : null}
-                        {money(shareAmt)}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              👤 ۱۰۰٪ این هزینه ({money(curAmt)}) فقط بر عهده <b>{partnerName(s, String(values.paidBy))}</b> ثبت می‌شود.
             </div>
-          ) : null}
-        </>
-      )}
+          );
+        } else if (curFlock && curSplit !== 'custom') {
+          const loaded = rowsFromFlock(curFlock);
+          const displayRows =
+            curSplit === 'equal' && loaded.rows.length > 0
+              ? loaded.rows.map((r, i) => ({
+                  partnerId: r.partnerId,
+                  value:
+                    i === loaded.rows.length - 1
+                      ? Math.round((100 - Math.round((100 / loaded.rows.length) * 100) / 100 * (loaded.rows.length - 1)) * 100) / 100
+                      : Math.round((100 / loaded.rows.length) * 100) / 100,
+                }))
+              : loaded.rows;
+          partnerWidget = (
+            <div className="field full">
+              <PartnerShareEditor
+                readOnly
+                partners={s.partners}
+                rows={displayRows}
+                mode={curSplit === 'equal' ? 'percent' : loaded.mode}
+                onChangeMode={() => {}}
+                onChangeRows={() => {}}
+                totalAmount={curAmt}
+                title={`شرکا و سهم آن‌ها در گله «${curFlock.name}»`}
+                badgeText={curSplit === 'equal' ? 'مساوی بین شرکای گله' : 'خودکار از گله'}
+              />
+            </div>
+          );
+        } else {
+          partnerWidget = (
+            <div className="field full">
+              <PartnerShareEditor
+                readOnly={false}
+                partners={s.partners}
+                rows={shareRows}
+                mode={shareMode}
+                onChangeMode={setShareMode}
+                onChangeRows={setShareRows}
+                totalAmount={curAmt}
+                title={
+                  curFlock
+                    ? `تعیین دستی شرکا برای هزینه گله «${curFlock.name}»`
+                    : 'شرکا و سهم آن‌ها (خارج از گله / عمومی)'
+                }
+                badgeText={curFlock ? 'دستی همین سند' : 'ورود دستی'}
+              />
+            </div>
+          );
+        }
+
+        return (
+          <>
+            <div className="field full" style={{ marginBottom: 8 }}>
+              <label className="lbl">انتخاب از کالاها و محصولات تعریف‌شده (اختیاری)</label>
+              <select
+                className="input"
+                value=""
+                onChange={(e) => {
+                  const prod = (s.products || []).find((p) => p.id === e.target.value);
+                  if (prod && setValue) {
+                    setValue('title', `خرید ${prod.name}`);
+                    setValue('sub', prod.name);
+                    setValue('unit', prod.unit);
+                    if (prod.defaultPrice && num(values.qty) > 0) {
+                      setValue('amount', num(values.qty) * num(prod.defaultPrice));
+                    }
+                    toast(`کالای «${prod.name}» بازخوانی شد`);
+                  }
+                }}
+              >
+                <option value="">انتخاب سریع از کاتالوگ کالاها و محصولات...</option>
+                {(s.products || [])
+                  .filter((p) => p.active !== false)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      [{p.category}] {p.name} ({p.unit})
+                    </option>
+                  ))}
+              </select>
+            </div>
+            {partnerWidget}
+          </>
+        );
+      }}
       onSubmit={(v) => {
+        const curFlockId = String(v.flockId || '');
+        const curSplit = String(v.split || 'share');
         const data: FormValues = {
           ...v,
           amount: num(v.amount),
           qty: num(v.qty),
-          shareMode: v.split === 'custom' ? shareMode : undefined,
         };
-        if (data.split === 'custom') {
-          const tot = s.partners.reduce((a, p) => a + num(shares[p.id]), 0);
-          if (shareMode === 'percent' && Math.abs(tot - 100) > 0.5) {
-            toast(`مجموع درصدها باید ۱۰۰ باشد (فعلی: ${tot})`, 'error');
+
+        if (curSplit === 'single') {
+          if (!v.paidBy || v.paidBy === 'fund') {
+            toast('در حالت «فقط پرداخت‌کننده»، نام یک شریک را انتخاب کنید', 'error');
             return false;
           }
-          if (shareMode === 'unit' && tot <= 0) {
-            toast('حداقل یک سهم برای شرکا وارد کنید', 'error');
-            return false;
-          }
-          data.shares = shares;
-          data.shareMode = shareMode;
-        } else {
           delete data.shares;
           delete data.shareMode;
+        } else if (curFlockId && curSplit !== 'custom') {
+          const fl = s.flocks.find((f) => f.id === curFlockId);
+          if (!fl?.shares?.length) {
+            toast('برای این گله هنوز شرکا تعیین نشده‌اند؛ ابتدا شرکای گله را مشخص کنید', 'error');
+            return false;
+          }
+          delete data.shares;
+          delete data.shareMode;
+        } else {
+          // خارج از گله یا حالت دستی برای همین هزینه
+          const err = validatePartnerShares(shareRows, shareMode, { requireAtLeastOne: true });
+          if (err) {
+            toast(err, 'error');
+            return false;
+          }
+          const shareMap: Record<string, number> = {};
+          shareRows.forEach((r) => {
+            shareMap[r.partnerId] = num(r.value);
+          });
+          data.shares = shareMap;
+          data.shareMode = shareMode;
         }
+
         if (editing) {
           actions.update('expenses', editing.id, asPatch<Expense>(data));
           toast('هزینه ویرایش شد');
@@ -287,12 +386,20 @@ export function SaleForm({ id, onClose }: { id?: string; onClose: () => void }) 
   const { toast } = useUI();
   const editing = id ? s.sales.find((x) => x.id === id) : null;
 
-  const [shareMode, setShareMode] = useState<'percent' | 'unit'>(editing?.shareMode || 'percent');
-  const [shares, setShares] = useState<Record<string, number>>(() => {
-    if (editing?.shares) return { ...editing.shares };
-    const init: Record<string, number> = {};
-    s.partners.forEach((p) => (init[p.id] = num(p.share)));
-    return init;
+  const initFlock = editing?.flockId ? s.flocks.find((f) => f.id === editing.flockId) : null;
+  const [shareMode, setShareMode] = useState<'percent' | 'unit'>(() => {
+    if (editing?.shareMode) return editing.shareMode;
+    if (initFlock?.shareMode === 'unit') return 'unit';
+    return 'percent';
+  });
+  const [shareRows, setShareRows] = useState<PartnerShareRow[]>(() => {
+    if (editing?.shares && Object.keys(editing.shares).length > 0) {
+      return Object.entries(editing.shares)
+        .filter(([, v]) => num(v) > 0)
+        .map(([partnerId, value]) => ({ partnerId, value: num(value) }));
+    }
+    if (initFlock) return rowsFromFlock(initFlock).rows;
+    return [];
   });
 
   const productTypes = Array.from(
@@ -330,7 +437,7 @@ export function SaleForm({ id, onClose }: { id?: string; onClose: () => void }) 
       type: 'select',
       col: 'half',
       options: [
-        { value: '', label: 'عمومی مزرعه' },
+        { value: '', label: 'خارج از گله (عمومی مزرعه)' },
         ...s.flocks.map((f) => ({ value: f.id, label: f.name })),
       ],
     },
@@ -339,10 +446,23 @@ export function SaleForm({ id, onClose }: { id?: string; onClose: () => void }) 
       label: 'واریز به',
       type: 'select',
       col: 'half',
-      options: [
-        { value: 'fund', label: 'صندوق مشترک' },
-        ...s.partners.map((p) => ({ value: p.id, label: p.name })),
-      ],
+      options: (values) => {
+        const fid = String(values.flockId || '');
+        const flock = fid ? s.flocks.find((f) => f.id === fid) : null;
+        if (flock?.shares?.length) {
+          const memberIds = new Set(flock.shares.map((sh) => sh.partnerId));
+          const members = s.partners.filter((p) => memberIds.has(p.id));
+          if (members.length > 0) {
+            return [{ value: 'fund', label: 'صندوق مشترک' }].concat(
+              members.map((p) => ({ value: p.id, label: p.name })),
+            );
+          }
+        }
+        return [
+          { value: 'fund', label: 'صندوق مشترک' },
+          ...s.partners.map((p) => ({ value: p.id, label: p.name })),
+        ];
+      },
     },
     { name: 'note', label: 'یادداشت', type: 'textarea', col: 'full' },
   ];
@@ -354,102 +474,100 @@ export function SaleForm({ id, onClose }: { id?: string; onClose: () => void }) 
       initial={initial}
       submitText={editing ? 'ذخیره' : 'ثبت فروش'}
       onClose={onClose}
-      extra={(values, setValue) => (
-        <>
-          <div className="field full" style={{ marginBottom: 8 }}>
-            <label className="lbl">انتخاب سریع از کالاها و محصولات</label>
-            <select
-              className="input"
-              value=""
-              onChange={(e) => {
-                const prod = (s.products || []).find((p) => p.id === e.target.value);
-                if (prod && setValue) {
-                  setValue('type', prod.name);
-                  if (prod.defaultPrice) setValue('pricePerKg', prod.defaultPrice);
-                  toast(`محصول «${prod.name}» بازخوانی شد`);
-                }
-              }}
-            >
-              <option value="">انتخاب از کاتالوگ محصولات...</option>
-              {(s.products || [])
-                .filter((p) => p.active !== false)
-                .map((p) => (
-                  <option key={p.id} value={p.id}>
-                    [{p.category}] {p.name} ({p.unit})
-                  </option>
-                ))}
-            </select>
-          </div>
+      extra={(values, setValue) => {
+        const curFlockId = String(values.flockId || '');
+        const curFlock = curFlockId ? s.flocks.find((f) => f.id === curFlockId) : null;
+        const totalAmt = num(values.amount) || num(values.qtyKg) * num(values.pricePerKg);
+        const flockLoaded = curFlock ? rowsFromFlock(curFlock) : null;
 
-          <div className="field full" style={{ marginTop: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
-              <label className="lbl" style={{ margin: 0 }}>
-                سهم شرکا در این فروش ({shareMode === 'unit' ? 'نسبتی / سهمی' : 'درصدی'})
-              </label>
-              <Chips
-                items={[
-                  { value: 'percent', label: 'درصدی (٪)' },
-                  { value: 'unit', label: 'نسبتی (سهمی)' },
-                ]}
-                active={shareMode}
-                onPick={(v) => setShareMode(v as 'percent' | 'unit')}
+        return (
+          <>
+            <div className="field full" style={{ marginBottom: 8 }}>
+              <label className="lbl">انتخاب سریع از کالاها و محصولات</label>
+              <select
+                className="input"
+                value=""
+                onChange={(e) => {
+                  const prod = (s.products || []).find((p) => p.id === e.target.value);
+                  if (prod && setValue) {
+                    setValue('type', prod.name);
+                    if (prod.defaultPrice) setValue('pricePerKg', prod.defaultPrice);
+                    toast(`محصول «${prod.name}» بازخوانی شد`);
+                  }
+                }}
+              >
+                <option value="">انتخاب از کاتالوگ محصولات...</option>
+                {(s.products || [])
+                  .filter((p) => p.active !== false)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      [{p.category}] {p.name} ({p.unit})
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            <div className="field full">
+              <PartnerShareEditor
+                readOnly={!!(curFlock && flockLoaded?.rows.length)}
+                partners={s.partners}
+                rows={curFlock && flockLoaded?.rows.length ? flockLoaded.rows : shareRows}
+                mode={curFlock && flockLoaded?.rows.length ? flockLoaded.mode : shareMode}
+                onChangeMode={setShareMode}
+                onChangeRows={setShareRows}
+                totalAmount={totalAmt}
+                title={
+                  curFlock
+                    ? `شرکا و سهم آن‌ها در فروش گله «${curFlock.name}»`
+                    : 'شرکا و سهم آن‌ها در این فروش (خارج از گله)'
+                }
+                badgeText={curFlock ? 'خودکار از گله' : 'ورود دستی'}
               />
             </div>
-            <div className="form-grid">
-              {s.partners.map((p) => {
-                const val = num(shares[p.id]);
-                const sumVal = s.partners.reduce((a, x) => a + num(shares[x.id]), 0);
-                const effectivePct =
-                  shareMode === 'unit' ? (sumVal > 0 ? (val / sumVal) * 100 : 0) : val;
-                const totalAmt = num(values.amount) || num(values.qtyKg) * num(values.pricePerKg);
-                const shareAmt =
-                  sumVal > 0 ? (totalAmt * val) / (shareMode === 'unit' ? sumVal : 100) : 0;
-
-                return (
-                  <div className="field" key={p.id}>
-                    <label className="lbl">
-                      {p.name} {shareMode === 'unit' ? '(تعداد سهم)' : '(درصد)'}
-                    </label>
-                    <input
-                      className="input num"
-                      type="number"
-                      min={0}
-                      max={shareMode === 'unit' ? undefined : 100}
-                      step={shareMode === 'unit' ? 1 : 0.1}
-                      value={shares[p.id] ?? 0}
-                      onChange={(e) =>
-                        setShares((prev) => ({ ...prev, [p.id]: num(e.target.value) }))
-                      }
-                    />
-                    <div className="hint" style={{ fontSize: 11 }}>
-                      {shareMode === 'unit' && sumVal > 0 ? (
-                        <span style={{ color: 'var(--brand)', display: 'block' }}>
-                          {n(val)} از {n(sumVal)} سهم ({n(effectivePct, 1)}٪)
-                        </span>
-                      ) : null}
-                      {money(shareAmt)}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </>
-      )}
-      onChange={(name, _v, values) => {
+          </>
+        );
+      }}
+      onChange={(name, value, values) => {
         if (name === 'qtyKg' || name === 'pricePerKg') {
           const amount = num(values.qtyKg) * num(values.pricePerKg);
           return { amount };
         }
+        if (name === 'flockId') {
+          const fid = String(value || '');
+          const flock = fid ? s.flocks.find((f) => f.id === fid) : null;
+          if (flock) {
+            const loaded = rowsFromFlock(flock);
+            setShareMode(loaded.mode);
+            setShareRows(loaded.rows);
+          } else {
+            setShareMode('percent');
+            setShareRows([]);
+          }
+        }
       }}
       onSubmit={(v) => {
+        const curFlockId = String(v.flockId || '');
+        const curFlock = curFlockId ? s.flocks.find((f) => f.id === curFlockId) : null;
+        const activeRows = curFlock?.shares?.length ? rowsFromFlock(curFlock).rows : shareRows;
+        const activeMode = curFlock?.shares?.length ? rowsFromFlock(curFlock).mode : shareMode;
+
+        const err = validatePartnerShares(activeRows, activeMode, { requireAtLeastOne: true });
+        if (err) {
+          toast(err, 'error');
+          return false;
+        }
+        const shareMap: Record<string, number> = {};
+        activeRows.forEach((r) => {
+          shareMap[r.partnerId] = num(r.value);
+        });
+
         const data: FormValues = {
           ...v,
           qtyKg: num(v.qtyKg),
           pricePerKg: num(v.pricePerKg),
           amount: num(v.amount) || num(v.qtyKg) * num(v.pricePerKg),
-          shares,
-          shareMode,
+          shares: shareMap,
+          shareMode: activeMode,
         };
         if (editing) {
           actions.update('sales', editing.id, asPatch<Sale>(data));
@@ -611,39 +729,37 @@ export function PartnerForm({ id, onClose }: { id?: string; onClose: () => void 
 
   const initial: FormValues = editing
     ? { ...editing }
-    : { name: '', phone: '', share: '', role: '', color: '#7C3AED', joined: today() };
+    : { name: '', phone: '', role: '', color: '#7C3AED', joined: today() };
 
   const fields: FieldDef[] = [
     { name: 'name', label: 'نام و نام خانوادگی', type: 'text', required: true, col: 'half' },
     { name: 'phone', label: 'موبایل', type: 'text', col: 'half' },
-    { name: 'share', label: 'درصد سهم پیش‌فرض (٪)', type: 'number', col: 'third', placeholder: 'مثلاً ۵۰ یا ۳۳.۳۳' },
-    { name: 'role', label: 'نقش', type: 'text', col: 'third', placeholder: 'مدیر مالی، فنی ...' },
+    { name: 'role', label: 'نقش / سمت', type: 'text', col: 'third', placeholder: 'مدیر مالی، فنی ...' },
     { name: 'color', label: 'رنگ', type: 'select', col: 'third', options: PARTNER_COLORS },
-    { name: 'joined', label: 'تاریخ عضویت', type: 'date', col: 'half' },
+    { name: 'joined', label: 'تاریخ عضویت', type: 'date', col: 'third' },
   ];
 
   return (
     <FormModal
-      title={editing ? 'ویرایش شریک' : 'افزودن شریک'}
+      title={editing ? 'ویرایش مشخصات شریک' : 'افزودن شریک جدید'}
       fields={fields}
       initial={initial}
       onClose={onClose}
+      extra={() => (
+        <div className="hint" style={{ marginTop: 8, background: '#F8FAFC', padding: '8px 10px', borderRadius: 8 }}>
+          💡 درصد یا میزان سهم هر شریک، به‌صورت کاملاً مجزا و مستقل هنگام تعریف <b>هر گله</b> یا ثبت اسناد خارج از گله مشخص می‌شود.
+        </div>
+      )}
       onSubmit={(v) => {
-        const shareVal = num(v.share);
-        if (shareVal < 0) {
-          toast('درصد سهم نمی‌تواند منفی باشد', 'error');
+        const cleanName = String(v.name || '').trim();
+        if (!cleanName) {
+          toast('نام شریک الزامی است', 'error');
           return false;
         }
-        const others = s.partners.filter((p) => !editing || p.id !== editing.id);
-        const tot = others.reduce((a, p) => a + num(p.share), 0) + shareVal;
-        if (tot > 100.01) {
-          toast(`جمع سهم‌ها ${tot.toFixed(2)}٪ می‌شود؛ حداکثر ۱۰۰٪ مجاز است`, 'error');
-          return false;
-        }
-        const data: FormValues = { ...v, share: shareVal };
+        const data: FormValues = { ...v, name: cleanName, share: 0 };
         if (editing) actions.update('partners', editing.id, asPatch<Partner>(data));
         else actions.add('partners', asNew<Partner>(data));
-        toast('شریک ذخیره شد');
+        toast(editing ? 'مشخصات شریک به‌روزرسانی شد' : 'شریک جدید به فهرست شرکا اضافه شد');
       }}
     />
   );
@@ -662,12 +778,31 @@ export function ContributionForm({
 
   const fields: FieldDef[] = [
     {
+      name: 'flockId',
+      label: 'گله مرتبط',
+      type: 'select',
+      col: 'half',
+      options: [
+        { value: '', label: 'خارج از گله (عمومی مزرعه)' },
+        ...s.flocks.map((f) => ({ value: f.id, label: f.name })),
+      ],
+    },
+    {
       name: 'partnerId',
       label: 'شریک',
       type: 'select',
       required: true,
       col: 'half',
-      options: s.partners.map((p) => ({ value: p.id, label: p.name })),
+      options: (values) => {
+        const fid = String(values.flockId || '');
+        const flock = fid ? s.flocks.find((f) => f.id === fid) : null;
+        if (flock?.shares?.length) {
+          const memberIds = new Set(flock.shares.map((sh) => sh.partnerId));
+          const members = s.partners.filter((p) => memberIds.has(p.id));
+          if (members.length > 0) return members.map((p) => ({ value: p.id, label: p.name }));
+        }
+        return s.partners.map((p) => ({ value: p.id, label: p.name }));
+      },
     },
     { name: 'date', label: 'تاریخ', type: 'date', required: true, col: 'half' },
     { name: 'amount', label: 'مبلغ', type: 'money', required: true, col: 'half' },
@@ -681,19 +816,36 @@ export function ContributionForm({
         { value: 'out', label: 'برداشت' },
       ],
     },
-    { name: 'note', label: 'توضیح', type: 'text', col: 'full' },
+    { name: 'note', label: 'توضیح', type: 'text', col: 'half' },
   ];
 
   return (
     <FormModal
       title="ثبت آورده / برداشت شریک"
       fields={fields}
-      initial={{ partnerId: partnerId || s.partners[0]?.id || '', date: today(), kind: 'in', amount: 0, note: '' }}
+      initial={{
+        flockId: '',
+        partnerId: partnerId || s.partners[0]?.id || '',
+        date: today(),
+        kind: 'in',
+        amount: 0,
+        note: '',
+      }}
       onClose={onClose}
+      onChange={(name, value, values) => {
+        if (name === 'flockId' && value) {
+          const flock = s.flocks.find((f) => f.id === String(value));
+          const memberIds = new Set((flock?.shares || []).map((sh) => sh.partnerId));
+          if (memberIds.size > 0 && !memberIds.has(String(values.partnerId))) {
+            return { partnerId: Array.from(memberIds)[0] };
+          }
+        }
+      }}
       onSubmit={(v) => {
         const amt = v.kind === 'out' ? -Math.abs(num(v.amount)) : Math.abs(num(v.amount));
         actions.add('contributions', {
           partnerId: String(v.partnerId),
+          flockId: String(v.flockId || ''),
           date: String(v.date),
           amount: amt,
           note: String(v.note ?? ''),
@@ -723,51 +875,34 @@ export function FlockForm({ id, onClose }: { id?: string; onClose: () => void })
   const [status, setStatus] = useState(editing?.status || 'active');
   const [endDate, setEndDate] = useState(editing?.endDate || '');
   const [notes, setNotes] = useState(editing?.notes || '');
-  const [shareMode, setShareMode] = useState<'unit' | 'percent'>(editing?.shareMode || 'unit');
-  const [rows, setRows] = useState<Array<{ partnerId: string; value: number }>>(() => {
+  const [shareMode, setShareMode] = useState<'unit' | 'percent'>(
+    editing?.shareMode === 'unit' ? 'unit' : 'percent',
+  );
+  const [rows, setRows] = useState<PartnerShareRow[]>(() => {
     if (editing?.shares?.length) {
-      return editing.shares.map((x) => ({
-        partnerId: x.partnerId,
-        value: editing.shareMode === 'percent' ? num(x.percent) : num(x.units),
-      }));
+      return editing.shares
+        .filter((x) => num(x.units) > 0 || num(x.percent) > 0)
+        .map((x) => ({
+          partnerId: x.partnerId,
+          value: editing.shareMode === 'unit' ? num(x.units) : num(x.percent),
+        }));
     }
-    return s.partners.map((p) => ({ partnerId: p.id, value: 0 }));
+    return [];
   });
-
-  const total = rows.reduce((a, r) => a + num(r.value), 0);
-  const pctOf = (v: number) => (total > 0 ? (num(v) / total) * 100 : 0);
-
-  const switchMode = (next: 'unit' | 'percent') => {
-    if (next === shareMode) return;
-    setRows((prev) => {
-      const tot = prev.reduce((a, r) => a + num(r.value), 0);
-      if (tot <= 0) return prev;
-      return prev.map((r) => ({
-        ...r,
-        value: Math.round((num(r.value) / tot) * 10000) / 100,
-      }));
-    });
-    setShareMode(next);
-  };
-
-  const recallPartners = () => {
-    const existing = new Map(rows.map((r) => [r.partnerId, r.value]));
-    setRows(s.partners.map((p) => ({ partnerId: p.id, value: existing.get(p.id) ?? 0 })));
-    toast('شرکا از بخش «شرکا و تسویه» بازخوانی شد');
-  };
 
   const save = () => {
     if (!name.trim()) {
       toast('نام گله را وارد کنید', 'error');
       return;
     }
-    const shares = rows
-      .filter((r) => num(r.value) > 0)
-      .map((r) => ({
-        partnerId: r.partnerId,
-        units: shareMode === 'unit' ? num(r.value) : pctOf(r.value),
-        percent: pctOf(r.value),
-      }));
+
+    const shareErr = validatePartnerShares(rows, shareMode, { requireAtLeastOne: true });
+    if (shareErr) {
+      toast(shareErr, 'error');
+      return;
+    }
+
+    const shares = toFlockShares(rows, shareMode);
 
     const data = {
       name: name.trim(),
@@ -939,56 +1074,15 @@ export function FlockForm({ id, onClose }: { id?: string; onClose: () => void })
         </div>
       </div>
 
-      <div className="sec-head" style={{ marginTop: 16 }}>
-        <div>
-          <h3>میزان شراکت</h3>
-          <span className="sec-sub">
-            جمع: {n(total, 0)} {shareMode === 'unit' ? 'سهم' : '٪'}
-            {total > 0 ? ' — سهم هر نفر بر همین نسبت‌ها محاسبه می‌شود' : ''}
-          </span>
-        </div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          <Chips
-            items={[
-              { value: 'unit', label: 'سهمی (۳ از ۹)' },
-              { value: 'percent', label: 'درصدی (٪)' },
-            ]}
-            active={shareMode}
-            onPick={(v) => switchMode(v as 'unit' | 'percent')}
-          />
-        </div>
-      </div>
-
-      <div className="form-grid">
-        {rows.map((r, i) => {
-          const p = s.partners.find((x) => x.id === r.partnerId);
-          return (
-            <div className="field third" key={r.partnerId}>
-              <label className="lbl">
-                {p?.name || 'شریک'} {shareMode === 'unit' ? '— سهم' : '— درصد'}
-              </label>
-              <DecimalInput
-                value={r.value}
-                placeholder={shareMode === 'unit' ? 'سهم' : 'درصد'}
-                onChange={(val) =>
-                  setRows((prev) =>
-                    prev.map((x, k) => (k === i ? { ...x, value: val } : x)),
-                  )
-                }
-              />
-              <div className="hint">
-                {shareMode === 'unit'
-                  ? `${n(pctOf(r.value), 1)}٪ از کل`
-                  : `${n(pctOf(r.value), 1)}٪ از ${n(total, 0)}`}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      <button className="btn sm mt-sm" type="button" onClick={recallPartners}>
-        <Icon name="users" size={14} /> بازخوانی شرکا از «شرکا و تسویه»
-      </button>
+      <PartnerShareEditor
+        partners={s.partners}
+        rows={rows}
+        mode={shareMode}
+        onChangeMode={setShareMode}
+        onChangeRows={setRows}
+        title="شرکای این گله و سهم آن‌ها"
+        badgeText={rows.length > 0 ? `${n(rows.length)} شریک منتخب` : undefined}
+      />
     </Modal>
   );
 }

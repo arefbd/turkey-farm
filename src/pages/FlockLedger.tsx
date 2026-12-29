@@ -6,6 +6,7 @@ import {
   num,
   openItems,
   personLabel,
+  settlement,
   sumTransactions,
   useApp,
 } from '../data/store';
@@ -67,28 +68,18 @@ export function FlockLedger({ flockId }: { flockId: string }) {
     if (row) row.remaining += i.remaining;
   });
 
-  /* --- شرکای همین دوره --- */
+  /* --- شرکای همین دوره (فقط شرکای عضو همین گله بدون دخالت گله‌های دیگر) --- */
   const percents = flockSharePercents(s, flockId);
-  const partnerRows = s.partners.map((p) => {
-    let buy = 0;
-    let sell = 0;
-    txs.forEach((t) => {
-      const sh = (t.shares || []).find((x) => x.partnerId === p.id);
-      if (!sh) return;
-      if (t.type === 'purchase') buy += num(sh.amount);
-      else if (t.type === 'purchase_return') buy -= num(sh.amount);
-      else if (t.type === 'sale') sell += num(sh.amount);
-      else if (t.type === 'sale_return') sell -= num(sh.amount);
-    });
-    return {
-      id: p.id,
-      name: p.name,
-      percent: percents[p.id] ?? 0,
-      buy,
-      sell,
-      net: sell - buy,
-    };
-  });
+  const flockSettle = settlement(s, { flockId });
+  const partnerRows = flockSettle.rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    percent: percents[r.id] ?? r.share,
+    buy: r.shareBuy,
+    sell: r.shareSell,
+    exp: r.shareExp,
+    net: r.shareProfit,
+  }));
 
   const hasShareDef = Object.keys(percents).length > 0;
 
@@ -174,8 +165,9 @@ export function FlockLedger({ flockId }: { flockId: string }) {
                 <th>شریک</th>
                 <th>سهم دوره</th>
                 <th>سهم از خرید</th>
+                <th>سهم از هزینه</th>
                 <th>سهم از فروش</th>
-                <th>خالص</th>
+                <th>سود / زیان خالص</th>
               </tr>
             </thead>
             <tbody>
@@ -184,8 +176,9 @@ export function FlockLedger({ flockId }: { flockId: string }) {
                   <td>
                     <b>{r.name}</b>
                   </td>
-                  <td className="num-cell">{n(r.percent, 1)}٪</td>
+                  <td className="num-cell">{n(r.percent, 2)}٪</td>
                   <td className="num-cell">{n(r.buy)}</td>
+                  <td className="num-cell">{n(r.exp)}</td>
                   <td className="num-cell">{n(r.sell)}</td>
                   <td className="num-cell">
                     <b style={{ color: r.net >= 0 ? '#059669' : '#DC2626' }}>{n(r.net)}</b>

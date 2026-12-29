@@ -65,6 +65,7 @@ export function ChequeForm({
   const [amount, setAmount] = useState(cheque ? String(cheque.amount) : '');
   const [personId, setPersonId] = useState(cheque?.personId || '');
   const [accountId, setAccountId] = useState(cheque?.accountId || '');
+  const [flockId, setFlockId] = useState(cheque?.flockId || '');
   const [notes, setNotes] = useState(cheque?.notes || '');
 
   const bankAccounts = useMemo(
@@ -106,6 +107,7 @@ export function ChequeForm({
       personId: personId || undefined,
       personName: selectedPerson ? personLabel(selectedPerson) : drawerName.trim() || undefined,
       accountId: accountId || undefined,
+      flockId: flockId || undefined,
       status: cheque?.status || 'pending',
       clearDate: cheque?.clearDate,
       destinationAccountId: cheque?.destinationAccountId,
@@ -313,6 +315,22 @@ export function ChequeForm({
                 ))}
               </select>
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-muted mb-1">گله مرتبط</label>
+            <select
+              className="select"
+              value={flockId}
+              onChange={(e) => setFlockId(e.target.value)}
+            >
+              <option value="">خارج از گله (عمومی مزرعه)</option>
+              {state.flocks.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name} ({f.code})
+                </option>
+              ))}
+            </select>
           </div>
 
           <div>

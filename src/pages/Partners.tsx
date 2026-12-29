@@ -5,8 +5,10 @@ import { Icon } from '../components/Icon';
 import { Avatar, Empty, PageHead, Row, SectionHead, Stat } from '../components/ui';
 import {
   actions,
+  flockLabel,
   flockSharePercents,
   flockStats,
+  matchFlockScope,
   num,
   partnerById,
   settlement,
@@ -33,16 +35,50 @@ export function Partners() {
   const s = useApp();
   const ui = useUI();
   const [mainTab, setMainTab] = useState<MainTab>('settle');
-  // انتخاب چندگانه گله‌ها: خالی یعنی همه گله‌ها (کل مزرعه)
+  // انتخاب چندگانه گله‌ها: خالی + !onlyGeneral یعنی کل مزرعه؛ onlyGeneral یعنی فقط خارج از گله
   const [selectedFlockIds, setSelectedFlockIds] = useState<string[]>([]);
+  const [onlyGeneral, setOnlyGeneral] = useState(false);
 
   const filter = useMemo(() => {
+    if (onlyGeneral) return { onlyGeneral: true };
     if (selectedFlockIds.length === 0) return {};
     if (selectedFlockIds.length === 1) return { flockId: selectedFlockIds[0] };
     return { flockIds: selectedFlockIds };
-  }, [selectedFlockIds]);
+  }, [selectedFlockIds, onlyGeneral]);
 
   const settle = settlement(s, filter);
+
+  const deletePartner = async (p: (typeof s.partners)[number]) => {
+    const memberFlocks = s.flocks.filter((f) =>
+      (f.shares || []).some((sh) => sh.partnerId === p.id && (num(sh.units) > 0 || num(sh.percent) > 0)),
+    );
+    if (memberFlocks.length > 0) {
+      ui.toast(
+        `شریک «${p.name}» عضو ${memberFlocks.map((f) => f.name).join('، ')} است. ابتدا عضویت او را از گله(ها) حذف یا گله را پاک کنید.`,
+        'error',
+      );
+      return;
+    }
+    const txRefs = s.transactions.filter((t) => (t.shares || []).some((x) => x.partnerId === p.id)).length;
+    const expRefs = s.expenses.filter(
+      (e) => e.paidBy === p.id || num(e.shares?.[p.id]) > 0,
+    ).length;
+    const payRefs = s.payments.filter(
+      (pay) => pay.payerId === p.id || pay.partnerId === p.id || pay.ownerId === p.id,
+    ).length;
+    const accRefs = s.accounts.filter((a) => a.partnerId === p.id).length;
+
+    const totalRefs = txRefs + expRefs + payRefs + accRefs;
+    const msg =
+      totalRefs > 0
+        ? `شریک «${p.name}» در ${n(totalRefs)} سند ثبت‌شده (معامله، هزینه، پرداخت یا حساب) سابقه دارد. آیا از حذف او از فهرست شرکا مطمئن هستید؟`
+        : `آیا شریک «${p.name}» از فهرست شرکا حذف شود؟`;
+
+    const ok = await ui.confirm(msg, { danger: true, ok: 'حذف شریک' });
+    if (!ok) return;
+    actions.remove('partners', p.id);
+    ui.toast(`شریک «${p.name}» حذف شد`);
+  };
 
   // محاسبات سرجمع گله‌های انتخابی
   const totalRevenue = settle.rows.reduce((sum, r) => sum + r.shareRevenue, 0);
@@ -246,31 +282,49 @@ export function Partners() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>🎯 فیلتر گله مبنای تسویه:</span>
                 <span className="badge purple" style={{ fontSize: 12, padding: '4px 10px' }}>
-                  {selectedFlockIds.length === 0
-                    ? '🌍 کل مزرعه (همه گله‌ها)'
-                    : selectedFlockIds.length === 1
-                    ? `🎯 گله ${s.flocks.find((f) => f.id === selectedFlockIds[0])?.name}`
-                    : `📊 تجمیعی ${selectedFlockIds.length} گله (${selectedFlockIds.map((id) => s.flocks.find((f) => f.id === id)?.name).join(' + ')})`}
+                  {onlyGeneral
+                    ? '🏢 خارج از گله (عمومی مزرعه)'
+                    : selectedFlockIds.length === 0
+                      ? '🌍 کل مزرعه (همه گله‌ها و عمومی)'
+                      : selectedFlockIds.length === 1
+                        ? `🎯 گله ${s.flocks.find((f) => f.id === selectedFlockIds[0])?.name}`
+                        : `📊 تجمیعی ${selectedFlockIds.length} گله (${selectedFlockIds.map((id) => s.flocks.find((f) => f.id === id)?.name).join(' + ')})`}
                 </span>
               </div>
               <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                {selectedFlockIds.length === 1
-                  ? 'نمایش حسابداری کاملاً تفکیک‌شده و مجزای این گله'
-                  : 'امکان انتخاب یک یا چند گله به صورت همزمان (کلیک برای فعال/غیرفعال کردن)'}
+                {onlyGeneral
+                  ? 'نمایش حسابداری مستقل معاملات و هزینه‌های خارج از سالن و گله‌ها'
+                  : selectedFlockIds.length === 1
+                    ? 'نمایش حسابداری کاملاً تفکیک‌شده و مجزای همین گله (بدون دخالت شرکای گله‌های دیگر)'
+                    : 'امکان انتخاب یک یا چند گله به‌صورت هم‌زمان (کلیک برای فعال/غیرفعال کردن)'}
               </div>
             </div>
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
               <button
                 type="button"
-                className={`btn sm ${selectedFlockIds.length === 0 ? 'primary' : ''}`}
-                onClick={() => setSelectedFlockIds([])}
+                className={`btn sm ${!onlyGeneral && selectedFlockIds.length === 0 ? 'primary' : ''}`}
+                onClick={() => {
+                  setOnlyGeneral(false);
+                  setSelectedFlockIds([]);
+                }}
                 style={{ borderRadius: 20 }}
               >
                 🌐 همه گله‌ها (کل مزرعه)
               </button>
+              <button
+                type="button"
+                className={`btn sm ${onlyGeneral ? 'primary' : ''}`}
+                onClick={() => {
+                  setOnlyGeneral(true);
+                  setSelectedFlockIds([]);
+                }}
+                style={{ borderRadius: 20 }}
+              >
+                🏢 خارج از گله (عمومی)
+              </button>
               {s.flocks.map((f) => {
-                const isSelected = selectedFlockIds.includes(f.id);
+                const isSelected = !onlyGeneral && selectedFlockIds.includes(f.id);
                 return (
                   <button
                     key={f.id}
@@ -282,6 +336,7 @@ export function Partners() {
                       background: isSelected ? undefined : '#FFF',
                     }}
                     onClick={() => {
+                      setOnlyGeneral(false);
                       if (isSelected) {
                         setSelectedFlockIds((prev) => prev.filter((id) => id !== f.id));
                       } else {
@@ -300,13 +355,15 @@ export function Partners() {
           <div className="card">
             <SectionHead
               title={
-                selectedFlockIds.length === 1
-                  ? `صورت تسویه و سود/زیان تفکیکی ${s.flocks.find((f) => f.id === selectedFlockIds[0])?.name}`
-                  : selectedFlockIds.length > 1
-                  ? `صورت تجمیعی تسویه و سود/زیان ${selectedFlockIds.length} گله انتخابی`
-                  : 'صورت تجمیعی تسویه و سود/زیان شرکا در کل مزرعه'
+                onlyGeneral
+                  ? 'صورت تسویه و سود/زیان معاملات و هزینه‌های خارج از گله'
+                  : selectedFlockIds.length === 1
+                    ? `صورت تسویه و سود/زیان تفکیکی ${s.flocks.find((f) => f.id === selectedFlockIds[0])?.name}`
+                    : selectedFlockIds.length > 1
+                      ? `صورت تجمیعی تسویه و سود/زیان ${selectedFlockIds.length} گله انتخابی`
+                      : 'صورت تجمیعی تسویه و سود/زیان شرکا در کل مزرعه'
               }
-              sub={`${n(settle.rows.length)} شریک — بر مبنای درصد دقیق سهام هر گله`}
+              sub={`${n(settle.rows.length)} شریک — بر مبنای درصد دقیق سهام همین بخش`}
             />
             <div className="tbl-wrap">
               <table className="tbl">
@@ -369,7 +426,7 @@ export function Partners() {
                     <td>
                       <b>جمع کل:</b>
                     </td>
-                    <td>100%</td>
+                    <td>{pct(settle.rows.reduce((a, r) => a + r.share, 0), 1)}</td>
                     <td className="num-cell" style={{ color: '#059669' }}>
                       {money(totalRevenue)}
                     </td>
@@ -499,8 +556,8 @@ export function Partners() {
           </div>
 
           <div className="card mt">
-            <SectionHead title="سهم شرکا از معاملات" sub="بر اساس درصد تعیین‌شده در هر معامله" />
-            {s.transactions.length ? (
+            <SectionHead title="سهم شرکا از معاملات" sub="بر اساس فیلتر انتخابی و درصد ثبت‌شده در هر معامله" />
+            {settle.rows.length && s.transactions.some((t) => matchFlockScope(t.flockId, filter)) ? (
               <>
                 <div className="tbl-wrap">
                   <table className="tbl">
@@ -513,41 +570,28 @@ export function Partners() {
                       </tr>
                     </thead>
                     <tbody>
-                      {s.partners.map((p) => {
-                        let buy = 0;
-                        let sell = 0;
-                        s.transactions.forEach((t) => {
-                          const sh = (t.shares || []).find((x) => x.partnerId === p.id);
-                          if (!sh) return;
-                          if (t.type === 'purchase') buy += num(sh.amount);
-                          else if (t.type === 'purchase_return') buy -= num(sh.amount);
-                          else if (t.type === 'sale') sell += num(sh.amount);
-                          else if (t.type === 'sale_return') sell -= num(sh.amount);
-                        });
-                        const net = sell - buy;
-                        return (
-                          <tr key={p.id}>
-                            <td>
-                              <b>{p.name}</b>
-                            </td>
-                            <td className="num-cell">{n(buy)}</td>
-                            <td className="num-cell">{n(sell)}</td>
-                            <td className="num-cell" style={{ color: net >= 0 ? '#059669' : '#DC2626' }}>
-                              {n(net)}
-                            </td>
-                          </tr>
-                        );
-                      })}
+                      {settle.rows.map((r) => (
+                        <tr key={r.id}>
+                          <td>
+                            <b>{r.name}</b>
+                          </td>
+                          <td className="num-cell">{n(r.shareBuy)}</td>
+                          <td className="num-cell">{n(r.shareSell)}</td>
+                          <td className="num-cell" style={{ color: r.shareTx >= 0 ? '#059669' : '#DC2626' }}>
+                            {n(r.shareTx)}
+                          </td>
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>
                 <div className="hint" style={{ marginTop: 8 }}>
-                  مبالغ بر اساس سهم درصدی ثبت‌شده در هر معامله محاسبه شده است.
+                  مبالغ بر اساس گله(های) انتخابی و سهم ثبت‌شده در هر معامله محاسبه شده است.
                 </div>
               </>
             ) : (
               <div className="hint" style={{ padding: '8px 2px' }}>
-                هنوز معامله‌ای ثبت نشده است. پس از ثبت معامله، سهم هر شریک اینجا نمایش داده می‌شود.
+                در این فیلتر معامله‌ای ثبت نشده است.
               </div>
             )}
           </div>
@@ -624,36 +668,67 @@ export function Partners() {
               }
             />
             <div className="grid grid-3" style={{ gap: 12 }}>
-              {s.partners.map((p) => (
-                <div className="card" key={p.id} style={{ border: `1px solid ${p.color}40`, margin: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-                    <Avatar name={p.name} color={p.color} size={38} />
-                    <div>
-                      <h4 style={{ margin: 0, fontSize: 15 }}>{p.name}</h4>
-                      <div style={{ color: 'var(--text-muted)', fontSize: '0.82rem' }}>{p.role || 'شریک'}</div>
+              {s.partners.map((p) => {
+                const memberInFlocks = s.flocks
+                  .map((f) => ({
+                    flock: f,
+                    sharePct: flockSharePercents(s, f.id)[p.id] || 0,
+                  }))
+                  .filter((x) => x.sharePct > 0);
+                return (
+                  <div className="card" key={p.id} style={{ border: `1px solid ${p.color}40`, margin: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                      <Avatar name={p.name} color={p.color} size={38} />
+                      <div>
+                        <h4 style={{ margin: 0, fontSize: 15 }}>{p.name}</h4>
+                        <div style={{ color: 'var(--text-muted)', fontSize: '0.82rem' }}>{p.role || 'شریک'}</div>
+                      </div>
+                    </div>
+                    <div style={{ fontSize: '0.84rem', display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: 'var(--text-muted)' }}>شماره تماس:</span>
+                        <span>{p.phone || '—'}</span>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: 'var(--text-muted)' }}>تاریخ عضویت:</span>
+                        <span>{p.joined ? format(p.joined, 'short') : '—'}</span>
+                      </div>
+                      <div style={{ marginTop: 4 }}>
+                        <span style={{ color: 'var(--text-muted)', fontSize: '0.78rem', display: 'block', marginBottom: 4 }}>
+                          عضویت در گله‌ها:
+                        </span>
+                        {memberInFlocks.length > 0 ? (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                            {memberInFlocks.map((m) => (
+                              <span
+                                key={m.flock.id}
+                                className="badge purple"
+                                style={{ fontSize: 11 }}
+                              >
+                                {m.flock.name}: {pct(m.sharePct, 1)}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>هنوز به گله‌ای متصل نشده</span>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 12 }}>
+                      <button className="btn sm" onClick={() => ui.open(<PartnerForm id={p.id} onClose={ui.close} />)}>
+                        <Icon name="pencil" size={13} /> ویرایش
+                      </button>
+                      <button
+                        className="btn sm"
+                        style={{ color: '#DC2626', borderColor: '#FECACA' }}
+                        onClick={() => deletePartner(p)}
+                      >
+                        <Icon name="trash" size={13} /> حذف
+                      </button>
                     </div>
                   </div>
-                  <div style={{ fontSize: '0.84rem', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <span style={{ color: 'var(--text-muted)' }}>درصد سهام پیش‌فرض:</span>
-                      <b style={{ color: p.color }}>{pct(p.share, 1)}</b>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <span style={{ color: 'var(--text-muted)' }}>شماره تماس:</span>
-                      <span>{p.phone || '—'}</span>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <span style={{ color: 'var(--text-muted)' }}>تاریخ عضویت:</span>
-                      <span>{p.joined ? format(p.joined, 'short') : '—'}</span>
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
-                    <button className="btn sm" onClick={() => ui.open(<PartnerForm id={p.id} onClose={ui.close} />)}>
-                      <Icon name="pencil" size={13} /> ویرایش
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -680,7 +755,7 @@ export function Partners() {
                         icon={<Avatar name={p.name} color={p.color} size={30} />}
                         iconBg={p.color + '1A'}
                         title={p.name}
-                        sub={`${format(c.date, 'long')}${c.note ? ' · ' + c.note : ''}`}
+                        sub={`${format(c.date, 'long')} · ${flockLabel(s, c.flockId || '')}${c.note ? ' · ' + c.note : ''}`}
                         amount={`${c.amount >= 0 ? '+' : '−'}${n(Math.abs(c.amount))}`}
                         amountTone={c.amount >= 0 ? 'pos' : 'neg'}
                         actions={

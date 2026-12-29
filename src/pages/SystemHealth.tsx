@@ -537,6 +537,62 @@ export function SystemHealth() {
         }
       });
 
+    // ۵. اسناد متصل به گله حذف‌شده (یتیم)
+    const flockIdSet = new Set(s.flocks.map((f) => f.id));
+    const orphanedTxs = s.transactions.filter((t) => t.flockId && !flockIdSet.has(t.flockId));
+    if (orphanedTxs.length > 0) {
+      anomalies.push({
+        id: 'orphaned_flock_txs',
+        level: 'warning',
+        section: 'معاملات و تفکیک گله‌ها',
+        title: `${n(orphanedTxs.length)} معامله متصل به گله حذف‌شده (معلق)`,
+        description: `معاملات با کدهای ${orphanedTxs.map((t) => t.code).join('، ')} به گله‌ای ارجاع دارند که دیگر در لیست گله‌ها وجود ندارد و در گزارش «کل مزرعه» اثر می‌گذارند.`,
+        suggestedFix: 'در بخش «معاملات»، این اسناد را ویرایش کرده و به گله صحیح متصل نمایید یا در صورت آزمایشی بودن حذف کنید.',
+      });
+    }
+
+    // ۶. کنترل جمع ۱۰۰٪ سهام شرکای گله‌ها
+    s.flocks.forEach((flock) => {
+      const shares = flock.shares || [];
+      if (shares.length === 0) {
+        anomalies.push({
+          id: `flock_no_shares_${flock.id}`,
+          level: 'warning',
+          section: 'شرکای گله',
+          title: `گله «${flock.name}» فاقد لیست شرکا است`,
+          description: `برای گله «${flock.name}» هیچ شریک و درصد سهمی ثبت نشده است.`,
+          suggestedFix: 'گله را ویرایش کرده و از فهرست شرکا، اعضای آن را با جمع سهم ۱۰۰٪ مشخص کنید.',
+        });
+      } else if (flock.shareMode === 'percent') {
+        const sumPct = shares.reduce((a, sh) => a + (Number(sh.percent) || 0), 0);
+        if (Math.abs(sumPct - 100) > 0.1) {
+          anomalies.push({
+            id: `flock_bad_pct_${flock.id}`,
+            level: 'danger',
+            section: 'شرکای گله',
+            title: `جمع سهام گله «${flock.name}» برابر ۱۰۰٪ نیست (${n(sumPct, 2)}٪)`,
+            description: `مجموع درصد سهم شرکای گله «${flock.name}» دقیقاً ۱۰۰٪ نیست.`,
+            suggestedFix: 'فرم ویرایش گله را باز کرده و سهام را به‌گونه‌ای تنظیم کنید که جمع دقیقاً ۱۰۰٪ شود.',
+          });
+        }
+      }
+    });
+
+    // ۷. اسناد مالی بدون گله و بدون جدول سهم اختصاصی
+    const legacyUnassignedExps = s.expenses.filter(
+      (e) => !e.flockId && e.split !== 'single' && (!e.shares || Object.keys(e.shares).length === 0),
+    );
+    if (legacyUnassignedExps.length > 0) {
+      anomalies.push({
+        id: 'legacy_unassigned_exps',
+        level: 'warning',
+        section: 'هزینه‌ها و تفکیک گله‌ها',
+        title: `${n(legacyUnassignedExps.length)} هزینه بدون گله و بدون تعیین سهم شرکا`,
+        description: `تعداد ${n(legacyUnassignedExps.length)} هزینه در سیستم نه به گله‌ای متصل هستند و نه فهرست شرکای مشخص دارند.`,
+        suggestedFix: 'در صفحه «هزینه‌ها»، هر مورد را ویرایش کرده و گله مرتبط یا شرکای واقعی آن را تعیین نمایید.',
+      });
+    }
+
     return anomalies;
   }, [s]);
 
